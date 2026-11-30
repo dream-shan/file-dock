@@ -34,6 +34,8 @@ internal sealed class ScreenshotOverlay : Form
         Bounds = desktop;
         Cursor = Cursors.Cross;
         KeyPreview = true;
+        // Selection rectangles repaint on every mouse move; double buffering removes the flicker.
+        DoubleBuffered = true;
         _actions = new FlowLayoutPanel
         {
             AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false,
@@ -44,6 +46,7 @@ internal sealed class ScreenshotOverlay : Form
         AddAction("另存为 PNG", Save);
         AddAction("取消", Close);
         Controls.Add(_actions);
+        ApplyActionScale(Cursor.Position);
     }
 
     private void AddAction(string title, Action action)
@@ -71,6 +74,8 @@ internal sealed class ScreenshotOverlay : Form
             return;
         }
         _ready = true;
+        ApplyActionScale(Cursor.Position);
+        Invalidate();
         Activate();
     }
 
@@ -86,6 +91,42 @@ internal sealed class ScreenshotOverlay : Form
         base.OnHandleDestroyed(e);
     }
 
+    private float _actionScale = 1f;
+    private Font? _scaledFont;
+    private Rectangle _hintMonitor;
+
+    internal Font ActionFont => _scaledFont ?? Font;
+    internal float ActionScale => _actionScale;
+    internal bool IsDoubleBuffered => DoubleBuffered;
+
+    private void ApplyActionScale(Point screenPoint)
+    {
+        var monitor = Screen.FromPoint(screenPoint).Bounds;
+        _hintMonitor = monitor;
+        float scale = (float)(NativeMethods.MonitorDpiScale(monitor)?.ScaleX ?? 1.0);
+        if (Math.Abs(scale - _actionScale) < 0.05f && _scaledFont != null) return;
+        _actionScale = scale;
+        var oldFont = _scaledFont;
+        // Under PerMonitorV2 a point-sized font is already scaled by Graphics.DpiX, so
+        // multiplying the point size by scale as well squares the monitor DPI. Size the
+        // action text in device pixels instead: exactly 12 px at 100% and 12 x scale above.
+        _scaledFont = new Font(Font.FontFamily, Math.Max(9f, 12f * scale), FontStyle.Regular, GraphicsUnit.Pixel);
+        _actions.Padding = new Padding((int)Math.Round(4 * scale));
+        foreach (Control control in _actions.Controls)
+        {
+            control.Font = _scaledFont;
+            control.Padding = new Padding((int)Math.Round(6 * scale), (int)Math.Round(2 * scale), (int)Math.Round(6 * scale), (int)Math.Round(2 * scale));
+            control.Margin = new Padding((int)Math.Round(2 * scale));
+        }
+        oldFont?.Dispose();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _scaledFont?.Dispose(); _scaledFont = null; }
+        base.Dispose(disposing);
+    }
+
     protected override void WndProc(ref Message message)
     {
         if (message.Msg == 0x0024 && _desktop.Width > 0)
@@ -97,8 +138,19 @@ internal sealed class ScreenshotOverlay : Form
             Marshal.StructureToPtr(sizes, message.LParam, false);
             return;
         }
+        // On mixed-DPI multi-monitor setups, spanning virtual desktop may emit WM_DPICHANGED
+        // without actual desktop geometry change; only abort if virtual screen actually changed.
+        if (message.Msg == 0x02E0)
+        {
+            if (Visible && _ready && SystemInformation.VirtualScreen != _desktop)
+            {
+                Hide();
+                BeginInvoke(new Action(Close));
+            }
+            return;
+        }
         // Discard stale screen pixels if geometry, power, or login session changes.
-        if (Visible && (message.Msg == 0x007E || (_ready && message.Msg == 0x02E0)
+        if (Visible && (message.Msg == 0x007E
             || (_ready && !_dialogOpen && message.Msg == 0x001C && message.WParam == 0)
             || (message.Msg == 0x0218 && message.WParam == 4)
             || (message.Msg == 0x02B1 && message.WParam.ToInt32() is 2 or 4 or 7)))
@@ -137,7 +189,21 @@ internal sealed class ScreenshotOverlay : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (!_dragging) return;
+        if (!_dragging)
+        {
+            // Moving the pointer across a mixed-DPI seam rescales the pre-drag hint,
+            // but once a selection exists keep the action bar scaled for its own monitor.
+            if (_selection.IsEmpty)
+            {
+                var monitor = Screen.FromPoint(Cursor.Position).Bounds;
+                if (monitor != _hintMonitor)
+                {
+                    ApplyActionScale(Cursor.Position);
+                    Invalidate();
+                }
+            }
+            return;
+        }
         var previous = _selection;
         _selection = ScreenshotSession.Selection(_desktop, _anchor, PointToScreen(e.Location));
         var dirty = previous.IsEmpty ? _selection : Rectangle.Union(previous, _selection);
@@ -155,12 +221,13 @@ internal sealed class ScreenshotOverlay : Form
         _selection = ScreenshotSession.Selection(_desktop, _anchor, pointer);
         if (!_selection.IsEmpty)
         {
+            ApplyActionScale(pointer);
             Rectangle monitor = Screen.FromPoint(pointer).Bounds;
             monitor.Offset(-_desktop.X, -_desktop.Y);
             _actions.Show();
             _actions.PerformLayout();
             int x = Math.Clamp(pointer.X - _desktop.X, monitor.Left, Math.Max(monitor.Left, monitor.Right - _actions.Width));
-            int y = Math.Clamp(pointer.Y - _desktop.Y + 8, monitor.Top, Math.Max(monitor.Top, monitor.Bottom - _actions.Height));
+            int y = Math.Clamp(pointer.Y - _desktop.Y + (int)Math.Round(8 * _actionScale), monitor.Top, Math.Max(monitor.Top, monitor.Bottom - _actions.Height));
             _actions.Location = new Point(x, y);
         }
         Invalidate();
@@ -193,9 +260,11 @@ internal sealed class ScreenshotOverlay : Form
         }
         else if (!_dragging)
         {
-            var monitor = Screen.FromPoint(Cursor.Position).Bounds;
-            var hint = new Point(monitor.Left - _desktop.X + 20, monitor.Top - _desktop.Y + 20);
-            TextRenderer.DrawText(e.Graphics, "拖动选择区域 · 右键取消", Font, hint, Color.White, Color.FromArgb(38, 42, 48));
+            var cursor = Cursor.Position;
+            var monitor = Screen.FromPoint(cursor).Bounds;
+            int margin = (int)Math.Round(20 * _actionScale);
+            var hint = new Point(monitor.Left - _desktop.X + margin, monitor.Top - _desktop.Y + margin);
+            TextRenderer.DrawText(e.Graphics, "拖动选择区域 · 右键取消", _scaledFont ?? Font, hint, Color.White, Color.FromArgb(38, 42, 48));
         }
     }
 
@@ -232,7 +301,8 @@ internal sealed class ScreenshotOverlay : Form
 
     internal void SaveSelection(string target)
     {
-        string temporary = Path.Combine(Path.GetDirectoryName(target)!, $".FileDock-{Guid.NewGuid():N}.tmp");
+        string directory = Path.GetDirectoryName(Path.GetFullPath(target)) ?? AppContext.BaseDirectory;
+        string temporary = Path.Combine(directory, $".FileDock-{Guid.NewGuid():N}.tmp");
         using var image = Crop();
         bool created = false;
         try
@@ -245,7 +315,13 @@ internal sealed class ScreenshotOverlay : Form
             File.Move(temporary, target, true);
             created = false;
         }
-        finally { if (created) File.Delete(temporary); }
+        finally
+        {
+            if (created)
+            {
+                try { File.Delete(temporary); } catch { }
+            }
+        }
         Result = "截图已保存";
         Close();
     }

@@ -95,6 +95,18 @@ internal static class TemperatureRecoveryVerification
                 now += 1000; empty.Value = 64; sampler.Sample();
                 Check(sampler.Temperature == 64 && empty.Opens == 1,
                     "A temporarily missing sensor can recover on the same hardware object");
+
+                // A handle that survives sleep/wake can keep answering while returning
+                // NaN forever; after the threshold the sampler must rebuild it instead of
+                // reporting "no sensor" until the service restarts.
+                empty.Value = double.NaN;
+                int beforeRebuild = created;
+                for (int attempt = 0; attempt < 3; attempt++) { now += 1000; sampler.Sample(); }
+                Check(double.IsNaN(sampler.Temperature) && created == beforeRebuild + 1 && empty.Closes >= 1,
+                    "Repeated invalid reads rebuild a stale temperature handle");
+                now += 2000; empty.Value = 70; sampler.Sample();
+                Check(sampler.Temperature == 70 && empty.Opens == 2,
+                    "Rebuilt temperature hardware recovers after its backoff");
             }
 
             string directory = Path.Combine(Path.GetFullPath(root), "temperature-diagnostics");
@@ -123,7 +135,33 @@ internal static class TemperatureRecoveryVerification
             File.WriteAllText(blocked, "fixture");
             new TemperatureDiagnosticLog(blocked).Write("close", error);
             Check(File.ReadAllText(blocked) == "fixture", "Unwritable diagnostics do not throw or overwrite existing files");
+
+            string authDirectory = Path.Combine(Path.GetFullPath(root), "temperature-auth-log");
+            Directory.CreateDirectory(authDirectory);
+            foreach (string stale in Directory.GetFiles(authDirectory)) File.Delete(stale);
+            string authCurrent = Path.Combine(authDirectory, "current.log");
+            now = 0;
+            var authLog = new TemperatureDiagnosticLog(authDirectory, () => now);
+            authLog.Write("auth", error);
+            authLog.Write("update", error);
+            Check(File.ReadAllLines(authCurrent).Length == 2,
+                "Auth and failure diagnostics keep independent rate limits");
+            now = TemperatureDiagnosticLog.AuthIntervalMilliseconds - 1; authLog.Write("auth", error);
+            Check(File.ReadAllLines(authCurrent).Length == 2, "Auth diagnostics are limited within their own window");
+            now = TemperatureDiagnosticLog.AuthIntervalMilliseconds; authLog.Write("auth", error);
+            Check(File.ReadAllLines(authCurrent).Length == 3, "Auth diagnostics resume at their own boundary");
+            now = TemperatureDiagnosticLog.FailureIntervalMilliseconds - 1; authLog.Write("update", error);
+            Check(File.ReadAllLines(authCurrent).Length == 3, "Failure diagnostics stay limited for thirty seconds");
+            now = TemperatureDiagnosticLog.FailureIntervalMilliseconds; authLog.Write("update", error);
+            Check(File.ReadAllLines(authCurrent).Length == 4, "Failure diagnostics resume at thirty seconds");
+            Check(TemperatureDiagnosticLog.AuthIntervalMilliseconds < TemperatureDiagnosticLog.FailureIntervalMilliseconds,
+                "Rejected clients are logged more often than rare hardware failures");
+
             HardwareControlEngineVerification.Run(Check);
+            Check(!typeof(TemperatureService).Assembly.GetTypes().Any(t =>
+                    t.Name.EndsWith("Verification", StringComparison.Ordinal) ||
+                    t.Name.EndsWith("Regression", StringComparison.Ordinal)),
+                "Production FileDockTemperature assembly excludes all verification types");
             Console.WriteLine("Temperature recovery self-test: " + checks + " checks passed.");
             return 0;
         }

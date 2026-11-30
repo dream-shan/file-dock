@@ -37,7 +37,8 @@ internal static class ShortcutDesktopVerification
         var wake=new ShortcutBinding{Enabled=true,Modifiers=7,Key=0x84};
         check((await window.ChangeShortcutAsync(ShortcutCatalog.Wake,wake)).Success,"Desktop: custom wake shortcut registers through production settings");
         await window.AddApplicationsAsync(new[]{Environment.ProcessPath!});var app=window.State.Applications.Last().Copy();
-        string marker=Path.Combine(directory,"shortcut-app-marker.txt");app.Arguments="--launch-probe \""+marker+"\"";app.WorkingDirectory=directory;
+        using var probe=new LaunchProbeSession();
+        app.Arguments=probe.BuildArguments("desktop-shortcut-probe");app.WorkingDirectory=directory;
         await window.SaveApplicationAsync(app);
         check((await window.ChangeShortcutAsync(ShortcutCatalog.Application(app.Id),new(){Enabled=true,Modifiers=7,Key=0x83})).Success,"Desktop: app launch shortcut registers through production settings");
         window.ExpandPanel();window.Activate();window.OpenShortcutSettings(ShortcutCatalog.Wake);await Task.Delay(180);
@@ -46,13 +47,13 @@ internal static class ShortcutDesktopVerification
         Chord(0x84);await Task.Delay(180);
         check(window.IsVisible&&input.Text==wake.Label,"Desktop: recording current wake combination does not hide dock");
         Chord(0x83);await Task.Delay(180);
-        check(!File.Exists(marker)&&input.Text.Contains("F20"),"Desktop: recording an app combination does not launch the app");
+        check(!probe.Received&&input.Text.Contains("F20"),"Desktop: recording an app combination does not launch the app");
         Find<Button>(dialog.View).Single(b=>Equals(b.Content,"保存快捷键")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));await Task.Delay(150);
         check(Find<TextBlock>(dialog.View).Any(t=>t.Text.Contains("冲突")),"Desktop: saving conflicting combination reports the named conflict");
         DemoVerification.SaveRender(window,Path.Combine(directory,"shortcut-manager-desktop.png"));
         ((IModuleHost)window).CloseDialog(dialog);window.Activate();Chord(0x83);
-        for(int i=0;i<80&&!File.Exists(marker);i++)await Task.Delay(50);
-        check(File.Exists(marker),"Desktop: original app shortcut remains active after rejected conflict");
+        var launched=await probe.WaitAsync(TimeSpan.FromSeconds(5));
+        check(launched!=null,"Desktop: original app shortcut remains active after rejected conflict");
         window.ExpandPanel();window.Activate();await Task.Delay(120);Chord(0x84);await Task.Delay(180);
         check(!window.IsVisible,"Desktop: original wake shortcut remains active after recording");
         await window.RemoveApplicationAsync(app.Id);

@@ -28,7 +28,7 @@ internal sealed class BrightnessController:IDisposable
     internal BrightnessController(Func<IBrightnessBackend> factory,Dispatcher dispatcher)=>_channel=new("FileDock brightness",factory,dispatcher,BrightnessSnapshot.Empty,(snapshot,error)=>snapshot with{Error=error});
     internal void SetActive(bool active)=>_channel.SetActive(active);
     internal void Refresh()=>_channel.Refresh();
-    internal void SetBrightness(BrightnessTarget target,int percent)=>_channel.Command(backend=>backend.Write(target,Math.Clamp(percent,0,100)));
+    internal void SetBrightness(BrightnessTarget target,int percent)=>_channel.CoalescedCommand(target.Id,backend=>backend.Write(target,Math.Clamp(percent,0,100)));
     internal Task DrainAsync()=>_channel.DrainAsync();
     public void Dispose()=>_channel.Dispose();
 }

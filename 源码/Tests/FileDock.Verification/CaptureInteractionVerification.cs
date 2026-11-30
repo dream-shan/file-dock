@@ -80,5 +80,23 @@ internal static class CaptureInteractionVerification
             check(included && window.IsVisible && !window.UpdateCaptureVisibility(),
                 "Include-dock capture preserves the visible panel and releases the guard on failure");
         } finally { window.State.IncludeDockInScreenshot = false; }
+
+        bool stayedHidden = false;
+        window.RunScreenshot((_,prepare,restore) => {
+            prepare();
+            try {
+                // A recorder shortcut or lock screen starts hiding the dock while the
+                // overlay is still up; restoring must not resurrect either surface.
+                window.MarkCapturePendingForVerification();
+                restore();
+                stayedHidden = !window.IsVisible && !window.DockEntry.IsVisible;
+            } finally {
+                window.CancelCaptureShortcutPending();
+                window.ExpandPanel();
+            }
+            return "已取消截图";
+        });
+        check(stayedHidden && window.IsVisible && !window.UpdateCaptureVisibility(),
+            "Screenshot restore keeps the dock hidden when a capture started during the overlay");
     }
 }

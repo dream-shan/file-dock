@@ -12,6 +12,13 @@ internal sealed partial class AppShortcutCatalogDialog
     private static string SourceLabel(AppShortcutGroup group, AppShortcutSource source) =>
         group.MenuSource == source ? "窗口菜单实读" : SourceName(source);
 
+    // Store-package groups carry an empty Path by design; normalizing it throws.
+    // A window read only ever targets a Win32 executable, so package records are skipped.
+    internal static AppShortcutGroup? FindMenuGroup(IEnumerable<AppShortcutGroup> groups, string path) =>
+        string.IsNullOrEmpty(path) ? null :
+        groups.FirstOrDefault(item => !item.HasPackageIdentity && !string.IsNullOrEmpty(item.Path) &&
+            SamePath(item.Path, path));
+
     private IEnumerable<CatalogRow> CatalogRows(string query)
     {
         static string NormalizeKeys(string value) => value.Replace(" +", "+").Replace("+ ", "+");
@@ -96,15 +103,23 @@ internal sealed partial class AppShortcutCatalogDialog
         if (_closed || _busy) return;
         var target = _allSoftware ? null : _selectedSoftware;
         _pickMenuWindow?.Invoke(async (name, path, hwnd) => {
-            string? packageId = _getWindowPackageId(hwnd);
-            if (target != null && (target.PackageOnly ? !string.Equals(packageId, target.Id, StringComparison.OrdinalIgnoreCase) :
-                target.Path == null || !SamePath(target.Path, path)))
+            try
             {
-                SetStatus($"所选窗口与「{target.Name}」不匹配。请重新选择该软件的窗口。");
-                FocusInitial();
-                return;
+                string? packageId = _getWindowPackageId(hwnd);
+                if (target != null && (target.PackageOnly ? !string.Equals(packageId, target.Id, StringComparison.OrdinalIgnoreCase) :
+                    target.Path == null || !SamePath(target.Path, path)))
+                {
+                    SetStatus($"所选窗口与「{target.Name}」不匹配。请重新选择该软件的窗口。");
+                    FocusInitial();
+                    return;
+                }
+                await ReadMenu(target?.Name ?? name, path, hwnd, packageId);
             }
-            await ReadMenu(target?.Name ?? name, path, hwnd, packageId);
+            catch (Exception ex)
+            {
+                DiagnosticLog.Error("menu-pick", ex);
+                if (!_closed) SetStatus("读取窗口菜单失败：" + ex.Message);
+            }
         },
             () => { if (!_closed) { SetStatus("已取消读取窗口菜单。"); FocusInitial(); } });
     }
@@ -140,7 +155,7 @@ internal sealed partial class AppShortcutCatalogDialog
                 SetStatus($"本次读到 {rules.Count} 条菜单快捷键。关闭本页后清除。");
                 return;
             }
-            var group = _getGroups().FirstOrDefault(item => SamePath(item.Path, path))?.Copy() ??
+            var group = FindMenuGroup(_getGroups(), path)?.Copy() ??
                 new AppShortcutGroup { Name = name, Path = path };
             string status = AppMenuCatalog.Refresh(group, rules, _getGlobals());
             bool saved = await _save(group);

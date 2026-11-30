@@ -7,14 +7,16 @@ namespace FileDockDemo.Features.Planner;
 
 internal sealed class PlannerUndo
 {
+    internal readonly string Target;
     internal readonly IReadOnlyList<PlanItem> Before;
     internal readonly HashSet<string> Children;
-    internal PlannerUndo(IReadOnlyList<PlanItem> before,IEnumerable<string> children){Before=before;Children=new(children);}
+    internal PlannerUndo(string target,IReadOnlyList<PlanItem> before,IEnumerable<string> children){Target=target;Before=before;Children=new(children);}
 }
 
 // Application operations: no Window, controls, AppState or file-system access.
-internal sealed class PlannerController
+internal sealed class PlannerController : IDisposable
 {
+    private bool _disposed;
     private readonly IPlannerStore _store;
     private readonly SemaphoreSlim _operations=new(1);
     internal Task Pending {get;private set;}=Task.CompletedTask;
@@ -35,20 +37,33 @@ internal sealed class PlannerController
     }
     private async Task<T> RunAsync<T>(Func<Task<T>> operation)
     {
-        await _operations.WaitAsync();try{return await operation();}finally{_operations.Release();}
+        try { await _operations.WaitAsync(); }
+        catch (ObjectDisposedException) { return default!; }
+        try{return await operation();}
+        finally{try{_operations.Release();}catch(ObjectDisposedException){}}
+    }
+    public void Dispose()
+    {
+        if(_disposed)return;
+        _disposed=true;
+        try{_operations.Dispose();}catch(ObjectDisposedException){}
     }
     internal Task<bool> SaveAsync(PlanItem plan)
     {
         var draft=plan.Copy();
-        return Execute(()=>{var items=Copy();int index=items.FindIndex(p=>p.Id==draft.Id);
+        return Execute(()=>{
+            var items=Copy();int index=items.FindIndex(p=>p.Id==draft.Id);
+            // 一次性计划改期后，旧的完成状态针对的是原日期，需要重置以免新日期直接显示为已完成。
+            if(index>=0 && draft.Kind=="once" && items[index].ScheduledDate.Date!=draft.ScheduledDate.Date)
+                PlanRules.SetDone(draft,false);
             if(index<0)items.Add(draft);else items[index]=draft;return _store.TryWriteAsync(items,draft.Level);});
     }
     internal Task<bool> ReconcileAsync(DateTime today)=>Execute(()=>{
         var items=Copy();return PlanRules.Reconcile(items,today)?_store.TryWriteAsync(items):Task.FromResult(true);
     });
-    internal Task<bool> SetDoneAsync(string id,bool done)=>Execute(()=>{
+    internal Task<bool> SetDoneAsync(string id,bool done,DateTime? day=null)=>Execute(()=>{
         var items=Copy();var p=items.FirstOrDefault(p=>p.Id==id);if(p==null)return Task.FromResult(false);
-        PlanRules.SetDone(p,done);return _store.TryWriteAsync(items);
+        PlanRules.SetDone(p,done,day);return _store.TryWriteAsync(items);
     });
     internal Task<(bool Success,PlannerUndo? Undo)> DeleteAsync(string id)=>Execute<(bool,PlannerUndo?)>(async ()=>
     {
@@ -56,12 +71,23 @@ internal sealed class PlannerController
         var children=before.Where(p=>p.ParentId==id).Select(p=>p.Id).ToArray();
         var items=before.Where(p=>p.Id!=id).Select(p=>p.Copy()).ToList();
         foreach(var child in items.Where(p=>p.ParentId==id))child.ParentId=null;
-        return await _store.TryWriteAsync(items)?(true,new PlannerUndo(before,children)):(false,null);
+        return await _store.TryWriteAsync(items)?(true,new PlannerUndo(id,before,children)):(false,null);
     });
     internal Task<bool> UndoAsync(PlannerUndo undo)=>Execute(()=>
     {
-        var items=Copy();foreach(var old in undo.Before){var now=items.FirstOrDefault(p=>p.Id==old.Id);
-            if(now==null)items.Add(old.Copy());else if(undo.Children.Contains(now.Id))now.ParentId=old.ParentId;}
+        var items=Copy();
+        // 只恢复被删除的目标项：期间由清理规则移除的无关计划不应因撤销而复活。
+        if(!items.Any(p=>p.Id==undo.Target))
+        {
+            var target=undo.Before.FirstOrDefault(p=>p.Id==undo.Target);
+            if(target!=null)items.Add(target.Copy());
+        }
+        foreach(var id in undo.Children)
+        {
+            var now=items.FirstOrDefault(p=>p.Id==id);
+            var old=undo.Before.FirstOrDefault(p=>p.Id==id);
+            if(now!=null&&old!=null)now.ParentId=old.ParentId;
+        }
         return _store.TryWriteAsync(items);
     });
 }

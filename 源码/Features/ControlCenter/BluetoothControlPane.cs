@@ -66,11 +66,13 @@ internal sealed class BluetoothControlPane:IDisposable
 
     private void StateChanged(Radio radio,object args)
     {
-        int generation=Volatile.Read(ref _generation);
         if(Interlocked.Exchange(ref _eventQueued,1)!=0)return;
         _= _dispatcher.BeginInvoke(DispatcherPriority.Background,()=>{
             Interlocked.Exchange(ref _eventQueued,0);
-            if(generation!=_generation||!_scope.Active)return;
+            // Do not compare against the generation captured at raise time: a
+            // generation bump while this callback was pending used to drop the
+            // notification, and every event coalesced behind it was lost too.
+            if(!_scope.Active)return;
             Render();RequestRefresh();
         });
     }
@@ -123,7 +125,17 @@ internal sealed class BluetoothControlPane:IDisposable
             }
             token.ThrowIfCancellationRequested();
             try{await WindowsBluetooth.SetStateAsync(target,on,token);}
-            finally{if(!token.IsCancellationRequested)await Read(token);}
+            finally
+            {
+                // Refreshing inside finally must not replace the operation's own
+                // exception (or turn a failure into a cancellation).
+                if(!token.IsCancellationRequested)
+                {
+                    try{await Read(token);}
+                    catch(OperationCanceledException){}
+                    catch(Exception){/* The list refresh failed; the toggle result still stands. */}
+                }
+            }
             return null;
         });
     }
@@ -144,8 +156,9 @@ internal sealed class BluetoothControlPane:IDisposable
         string state=radio==null?_radios.Count>1?"多个适配器，请使用系统设置":_scope.Busy?"正在读取…":_scope.Message!=null?"暂不可用":"未检测到适配器"
             :!radio.Switchable?"硬件或系统已禁用":radio.On?"已开启":"已关闭";
         int connected=_paired.Count(d=>d.Connected==true);
-        string summary=radio?.On==true&&connected>0?$"已连接 {connected} 台":state;
-        Tile.Render(summary,_scope.Active&&!_scope.Busy&&radio?.Switchable==true,radio?.On,_scope.Message);
+        // _paired is cleared whenever the details pane closes, and the tile is only
+        // visible while it is closed, so a "已连接 N 台" summary could never render.
+        Tile.Render(state,_scope.Active&&!_scope.Busy&&radio?.Switchable==true,radio?.On,_scope.Message);
         if(_scope.Message!=null&&_detailsLifetime==null)Tile.ToolTip=_scope.Message;else Tile.ClearValue(FrameworkElement.ToolTipProperty);
         _status.Text=state;
         _message.Text=_scope.Busy?"正在处理…":_scope.Message??"";

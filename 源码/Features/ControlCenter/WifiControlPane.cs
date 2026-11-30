@@ -105,11 +105,13 @@ internal sealed class WifiControlPane:IDisposable
     private void NetworkChanged(object sender)=>QueueRefresh();
     private void QueueRefresh()
     {
-        int generation=Volatile.Read(ref _visibleGeneration);
         if(Interlocked.Exchange(ref _eventQueued,1)!=0)return;
         _= _dispatcher.BeginInvoke(DispatcherPriority.Background,()=>{
             Interlocked.Exchange(ref _eventQueued,0);
-            if(generation==_visibleGeneration)RequestRefresh();
+            // Refreshing against the current generation rather than the one captured
+            // at raise time: a generation bump while this callback was pending used
+            // to discard the notification, losing every event coalesced behind it.
+            RequestRefresh();
         });
     }
     internal void RequestRefresh()
@@ -183,9 +185,19 @@ internal sealed class WifiControlPane:IDisposable
         if(Selected is not { Enabled:bool on,Blocked:false } adapter||_scope.Busy)return Task.CompletedTask;
         return _scope.RunAsync(async token=>{
             try{await Task.Run(async()=>{using var wifi=new NativeWifi(false);await wifi.SetRadioAsync(adapter.Id,!on,token);},token);}
-            finally{if(!token.IsCancellationRequested)await UpdateInventory(token);}
+            finally{await RefreshInventoryQuietlyAsync(token);}
             return null;
         });
+    }
+
+    // A refresh inside finally used to be able to replace the operation's own
+    // exception (or turn a failure into a cancellation), hiding the real cause.
+    private async Task RefreshInventoryQuietlyAsync(CancellationToken token)
+    {
+        if(token.IsCancellationRequested)return;
+        try{await UpdateInventory(token);}
+        catch(OperationCanceledException){/* The main operation reports cancellation itself. */}
+        catch(Exception){/* Only the list refresh failed; the operation result still stands. */}
     }
 
     private Task DisconnectAsync()
@@ -193,7 +205,7 @@ internal sealed class WifiControlPane:IDisposable
         if(Selected is not {Connected:true} adapter||_detailsLifetime==null||_scope.Busy)return Task.CompletedTask;
         return _scope.RunAsync(async token=>{
             try{await Task.Run(async()=>{using var wifi=new NativeWifi(false);await wifi.DisconnectAsync(adapter,token);},token);}
-            finally{if(!token.IsCancellationRequested)await UpdateInventory(token);}
+            finally{await RefreshInventoryQuietlyAsync(token);}
             if(_listedFor==adapter.Id)await UpdateListedNetworks(adapter.Id,token);
             return "已断开当前连接";
         },_detailsLifetime.Token);
@@ -222,7 +234,7 @@ internal sealed class WifiControlPane:IDisposable
         return _scope.RunAsync(async token=>{
             string result;
             try{result=await Task.Run(async()=>{using var wifi=new NativeWifi();return await wifi.ConnectAsync(adapter.Id,target,password,remember,automatic,token);},token);}
-            finally{if(!token.IsCancellationRequested)await UpdateInventory(token);}
+            finally{await RefreshInventoryQuietlyAsync(token);}
             token.ThrowIfCancellationRequested();ClearEditor();
             if(_listedFor==adapter.Id)
             {

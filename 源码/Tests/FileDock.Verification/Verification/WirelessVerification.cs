@@ -17,6 +17,21 @@ internal static class WirelessVerification
 {
     internal static async Task Run(MainWindow window,string directory,Action<bool,string> check)
     {
+        try
+        {
+            var wifi=new NativeWifi(true);
+            bool rooted=wifi.KeepsCallbackRooted;
+            for(int i=0;i<3;i++){GC.Collect();GC.WaitForPendingFinalizers();}
+            wifi.Dispose();wifi.Dispose();
+            check(rooted,"Wi-Fi client roots its native notification delegate until the handle closes");
+        }
+        catch(Exception ex) when(ex is WirelessException or DllNotFoundException)
+        {
+            // The wireless service may be stopped on a wired-only machine; the check is
+            // reported instead of silently passing.
+            Console.WriteLine("SKIP: Wi-Fi notification lifetime check unavailable: "+ex.Message);
+        }
+
         var profile=new WifiNetwork("E4B8ADE69687","中文",null,WifiSecurity.Wpa2Personal,72,false,true,7,4);
         var document=XElement.Parse(WifiProfile.Create(profile,"测试 & <网络>","pas<&>s123",true));
         var ns=document.Name.Namespace;

@@ -29,6 +29,12 @@ internal static class ScreenshotVerification
         using var sample = new Bitmap(320, 180, PixelFormat.Format24bppRgb);
         sample.SetPixel(20, 18, Color.OrangeRed);
         using var overlay = new ScreenshotOverlay(sample, new Rectangle(Point.Empty, sample.Size));
+        float actionScale = overlay.ActionScale;
+        var actionFont = overlay.ActionFont;
+        check(overlay.IsDoubleBuffered && actionFont.Unit == GraphicsUnit.Pixel &&
+              Math.Abs(actionFont.Size - Math.Max(9f, 12f * actionScale)) < 0.6f &&
+              (actionScale <= 1.01f || actionFont.Size < 12f * actionScale * actionScale - 0.5f),
+            "Screenshot action text is sized once in device pixels instead of squaring the monitor DPI");
         IntPtr window = overlay.Handle;
         SendMessage(window, 0x0201, 1, Position(45, 32));
         SendMessage(window, 0x0200, 1, Position(20, 18));

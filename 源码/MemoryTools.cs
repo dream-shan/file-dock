@@ -41,6 +41,35 @@ internal sealed class MemoryActionGate
 
 internal readonly record struct MemoryCleanupResult(MemoryReading Before, MemoryReading After, int Trimmed, int Skipped);
 
+/// <summary>整轮整理中复用的身份与缓冲区，避免为每个进程重复查询与分配。</summary>
+internal sealed class TrimContext
+{
+    internal string? CurrentSid { get; private set; }
+    internal string WindowsPrefix { get; private set; } = "";
+    internal int CurrentSession { get; private set; } = -1;
+    internal StringBuilder Path { get; } = new(32768);
+
+    internal static TrimContext Create()
+    {
+        var context = new TrimContext();
+        try
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            context.CurrentSid = current.User?.Value;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or System.Security.SecurityException) { }
+        try { context.WindowsPrefix = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\"; }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException) { }
+        try
+        {
+            using var own = Process.GetCurrentProcess();
+            context.CurrentSession = own.SessionId;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }
+        return context;
+    }
+}
+
 internal static class MemoryTools
 {
     internal static MemoryReading Read()
@@ -57,31 +86,33 @@ internal static class MemoryTools
         pid > 4 && pid != Environment.ProcessId && (uint)pid != protectedPid && (uint)pid != foregroundPid &&
         session == currentSession && sameUser && !elevated && !critical && !systemImage;
 
-    internal static bool TryTrim(int pid, uint protectedPid)
+    internal static bool TryTrim(int pid, uint protectedPid, TrimContext? context = null)
     {
         if (pid <= 4 || pid == Environment.ProcessId || (uint)pid == protectedPid || (uint)pid == ForegroundPid()) return false;
+        context ??= TrimContext.Create();
         IntPtr process = OpenProcess(0x1100, false, pid); // limited query + set quota; never request termination/debug rights.
         if (process == IntPtr.Zero) return false;
         try
         {
-            if (!ProcessIdToSessionId((uint)pid, out uint session) || !IsProcessCritical(process, out bool critical) ||
-                !OpenProcessToken(process, 8, out IntPtr token)) return false;
-            bool sameUser, elevated;
+            if (!IsProcessCritical(process, out bool critical) || !OpenProcessToken(process, 8, out IntPtr token)) return false;
+            bool sameUser, elevated; int session;
             try
             {
                 using var identity = new WindowsIdentity(token);
-                using var current = WindowsIdentity.GetCurrent();
-                sameUser = identity.User != null && identity.User == current.User;
+                sameUser = identity.User is not null && context.CurrentSid is not null &&
+                    string.Equals(identity.User.Value, context.CurrentSid, StringComparison.OrdinalIgnoreCase);
                 if (!GetTokenInformation(token, 20, out int elevation, sizeof(int), out _)) return false;
                 elevated = elevation != 0;
+                // 令牌自带会话 ID，比再查一次 ProcessIdToSessionId 更准确且少一次内核调用。
+                if (!GetTokenInformation(token, 12, out uint tokenSession, sizeof(uint), out _)) return false;
+                session = (int)tokenSession;
             }
             finally { CloseHandle(token); }
-            var path = new StringBuilder(32768); uint size = (uint)path.Capacity;
+            var path = context.Path;
+            path.Clear(); uint size = (uint)path.Capacity;
             if (!QueryFullProcessImageName(process, 0, path, ref size)) return false;
-            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
-            bool system = path.ToString().StartsWith(windows, StringComparison.OrdinalIgnoreCase);
-            using var own = Process.GetCurrentProcess();
-            if (!Eligible(pid, (int)session, own.SessionId, sameUser, elevated, critical, system, protectedPid, ForegroundPid())) return false;
+            bool system = path.ToString().StartsWith(context.WindowsPrefix, StringComparison.OrdinalIgnoreCase);
+            if (!Eligible(pid, session, context.CurrentSession, sameUser, elevated, critical, system, protectedPid, ForegroundPid())) return false;
             return K32EmptyWorkingSet(process);
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or UnauthorizedAccessException) { return false; }
@@ -92,6 +123,8 @@ internal static class MemoryTools
         if (App.IsSelfTest) throw new InvalidOperationException("Self-tests must not trim unrelated applications.");
         MemoryReading before = Read(); int trimmed = 0, skipped = 0;
         var clock = Stopwatch.StartNew();
+        // 当前用户 SID、Windows 目录前缀与大缓冲区在整轮整理中复用，避免每个进程都重新分配。
+        var context = TrimContext.Create();
         var processes = Process.GetProcesses();
         try
         {
@@ -99,21 +132,11 @@ internal static class MemoryTools
             {
                 token.ThrowIfCancellationRequested();
                 if (clock.Elapsed > TimeSpan.FromSeconds(8)) break;
-                if (TryTrim(process.Id, protectedPid)) trimmed++; else skipped++;
+                if (TryTrim(process.Id, protectedPid, context)) trimmed++; else skipped++;
             }
         }
         finally { foreach (var process in processes) process.Dispose(); }
         return new(before, Read(), trimmed, skipped);
-    }
-
-    // Isolated real-process fixture; no user data or unrelated processes are touched.
-    internal static int RunProbe(string directory)
-    {
-        byte[] pages = new byte[64 * 1024 * 1024];
-        for (int i = 0; i < pages.Length; i += 4096) pages[i] = 1;
-        File.WriteAllText(Path.Combine(directory,"ready"), "ready");
-        for (int i = 0; i < 200 && !File.Exists(Path.Combine(directory,"stop")); i++) Thread.Sleep(100);
-        GC.KeepAlive(pages); return 0;
     }
 
     [StructLayout(LayoutKind.Sequential)] private struct MemoryStatus
@@ -124,12 +147,12 @@ internal static class MemoryTools
     [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
     [DllImport("kernel32.dll", SetLastError=true)] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll")] private static extern bool ProcessIdToSessionId(uint pid, out uint session);
     [DllImport("kernel32.dll", SetLastError=true)] private static extern bool IsProcessCritical(IntPtr process, out bool critical);
     [DllImport("kernel32.dll")] private static extern bool K32EmptyWorkingSet(IntPtr process);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref uint size);
     [DllImport("advapi32.dll",SetLastError=true)] private static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
     [DllImport("advapi32.dll")] private static extern bool GetTokenInformation(IntPtr token,int info,out int data,int length,out int returned);
+    [DllImport("advapi32.dll")] private static extern bool GetTokenInformation(IntPtr token,int info,out uint data,int length,out int returned);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
 }

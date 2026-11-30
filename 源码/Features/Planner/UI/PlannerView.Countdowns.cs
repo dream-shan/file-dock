@@ -8,13 +8,14 @@ namespace FileDockDemo.Features.Planner;
 public sealed partial class PlannerView
 {
     private IPlannerStore? _countdownStore;private CountdownCard? _countdownEditor;private bool _datesCollapsed,_allDates;
-    private void RenderCountdowns()
+    private void RenderCountdowns(DateTime today)
     {
         if(_countdownStore==null)return;
         var panel=new StackPanel{Margin=new Thickness(0,0,0,12)};
         var heading=new DockPanel();
-        var items=_countdownStore.ReadCountdowns().Where(p=>_allDates||p.Annual||p.Days(PlanRules.Today)>=0).OrderBy(p=>p.Days(PlanRules.Today)<0).ThenBy(p=>p.Next(PlanRules.Today)).ToArray();
-        if(_countdownStore.ReadCountdowns().Count>2||_allDates||_countdownStore.ReadCountdowns().Any(p=>!p.Annual&&p.Days(PlanRules.Today)<0))
+        var saved=_countdownStore.ReadCountdowns();
+        var items=saved.Where(p=>_allDates||p.Annual||p.Days(today)>=0).OrderBy(p=>p.Days(today)<0).ThenBy(p=>p.Next(today)).ToArray();
+        if(saved.Count>2||_allDates||saved.Any(p=>!p.Annual&&p.Days(today)<0))
         {
             var all=Button(_allDates?"收起":"查看全部",()=>{_allDates=!_allDates;_datesCollapsed=false;Render();});
             all.FontSize=11;DockPanel.SetDock(all,Dock.Right);heading.Children.Add(all);
@@ -25,7 +26,7 @@ public sealed partial class PlannerView
             var rows=new StackPanel();
             foreach(var item in (_allDates?items:items.Take(2)))
             {
-                int days=item.Days(PlanRules.Today);var target=item.Next(PlanRules.Today);
+                int days=item.Days(today);var target=item.Next(today);
                 var row=new Grid();
                 row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(42)});
                 row.ColumnDefinitions.Add(new ColumnDefinition());
@@ -61,10 +62,18 @@ public sealed partial class PlannerView
     private void EditCountdown(CountdownItem? item)
     {
         if(_host==null||_countdownStore==null||IsEditing)return;
-        var card=new CountdownCard(item,_host,async value=>{
-            var list=_countdownStore.ReadCountdowns().Where(p=>p.Id!=item?.Id).ToList();if(value!=null)list.Add(value);
-            if(!await _countdownStore.WriteCountdownsAsync(list))return false;
-            _host.CloseDialog(_countdownEditor!);_countdownEditor=null;Render();_host.ShowStatus(value==null?"已删除重要日期":"已保存重要日期");return true;
-        },()=>FocusAdd());card.Closed+=()=>{if(ReferenceEquals(_countdownEditor,card))_countdownEditor=null;};_countdownEditor=card;_host.ShowDialog(card);
+        var host=_host;var store=_countdownStore;
+        CountdownCard? card=null;
+        // 保存回调在 await 之后才访问视图状态：Detach 会把 _host/_countdownStore 置空，
+        // 因此这里改用局部快照，并以 ReferenceEquals 判断卡片是否仍属于本视图。
+        card=new CountdownCard(item,host,async value=>{
+            var list=store.ReadCountdowns().Where(p=>p.Id!=item?.Id).ToList();if(value!=null)list.Add(value);
+            if(!await store.WriteCountdownsAsync(list))return false;
+            if(ReferenceEquals(_countdownEditor,card))_countdownEditor=null;
+            if(card!=null)host.CloseDialog(card);
+            Render();host.ShowStatus(value==null?"已删除重要日期":"已保存重要日期");return true;
+        },()=>FocusAdd());
+        card.Closed+=()=>{if(ReferenceEquals(_countdownEditor,card))_countdownEditor=null;};
+        _countdownEditor=card;host.ShowDialog(card);
     }
 }

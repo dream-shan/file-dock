@@ -18,12 +18,24 @@ internal static class PerformanceVerification
             "Reset CPU counters do not produce false utilization");
         check(PerformanceService.ByteRate(5000, 1000, 2) == 2000 && PerformanceService.ByteRate(500, 1000, 2) == null,
             "Network rates use elapsed time and reject counter resets");
+        check(PerformanceService.ByteRate(5000, 1000, 0.05) == null && PerformanceService.ByteRate(5000, 1000, 0.25) == 16000 &&
+              PerformanceService.ByteRate(5000, 1000, 0) == null,
+            "Network rates wait for a usable sampling interval instead of dividing a tiny byte delta");
         check(PerformanceService.ValidTemperature(0) == null && PerformanceService.ValidTemperature(double.NaN) == null && PerformanceService.ValidTemperature(999) == null,
             "Invalid temperatures stay unavailable rather than showing fabricated readings");
         check(NetworkTraffic.IsPhysicalTrafficInterface(1, 71, 1) && !NetworkTraffic.IsPhysicalTrafficInterface(3, 71, 1) && !NetworkTraffic.IsPhysicalTrafficInterface(0, 6, 1), "Network counters exclude filter and virtual interfaces");
         const string adapter = "luid_0x00000000_0x000108f9";
         check(GpuEngineMetrics.IsPhysicalAddress(1, 0, 0) && !GpuEngineMetrics.IsPhysicalAddress(uint.MaxValue, 65535, 65535),
             "Remote display aliases with a sentinel PCI address cannot impersonate the physical GPU");
+        IntPtr gpuBuffer = IntPtr.Zero;
+        try
+        {
+            gpuBuffer = GpuEngineMetrics.AllocateOrResizeBuffer(gpuBuffer, 64);
+            IntPtr resized = GpuEngineMetrics.AllocateOrResizeBuffer(gpuBuffer, 256);
+            gpuBuffer = resized;
+            check(gpuBuffer != IntPtr.Zero, "GPU engine metrics allocates initial native buffer before resizing");
+        }
+        finally { if (gpuBuffer != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(gpuBuffer); }
         string Instance(int pid, int engine, string type, string identity = adapter) => $"pid_{pid}_{identity}_phys_0_eng_{engine}_engtype_{type}";
         var gpu = GpuEngineMetrics.Aggregate(new[] {
             new GpuEngineMetrics.Reading(Instance(1, 0, "3D"), 12),
@@ -52,6 +64,7 @@ internal static class PerformanceVerification
         }, adapter).Percent == null, "Missing or invalid GPU counters do not fabricate a reading or fall back to a different metric");
         check(GpuEngineMetrics.Aggregate(new[] {new GpuEngineMetrics.Reading(Instance(1, 0, "3D"), 120, 1)}, adapter).Percent == 100,
             "New valid GPU counter data is accepted and aggregate is bounded");
+        VerifyAdapterSelection(check);
         string legacy = Path.Combine(root, "legacy-state"); Directory.CreateDirectory(legacy);
         File.WriteAllText(Path.Combine(legacy, "state.json"), "{\"Version\":1,\"State\":{\"Pins\":[{\"Id\":\"kept\",\"Path\":\"C:\\\\example.txt\",\"DisplayName\":\"kept\",\"Order\":0}],\"History\":[],\"HiddenRecent\":[],\"DockSide\":\"Left\",\"DockTop\":120,\"KeepOpen\":true}}");
         var storage = new StorageService(legacy); var state = storage.Load(); storage.Save(state);
@@ -166,5 +179,63 @@ internal static class PerformanceVerification
         window.SetThemeMode(originalTheme);
         window.State.Pins=savedPins; window.ApplyFilters();
         window.CollapsePanel(); window.ExpandPanel(); await Task.Delay(1200);
+    }
+
+    // Two identical cards share one model name, so a name-only match is ambiguous and
+    // used to leave the panel reporting "无法唯一匹配". PCI addresses stay unique.
+    private static void VerifyAdapterSelection(Action<bool, string> check)
+    {
+        var identical = new[]
+        {
+            new GpuAdapterCandidate("NVIDIA GeForce RTX 4090", "luid_0x00000000_0x000108f9", new GpuPciAddress(1, 0, 0), 24UL << 30),
+            new GpuAdapterCandidate("NVIDIA GeForce RTX 4090", "luid_0x00000000_0x00010900", new GpuPciAddress(2, 0, 0), 24UL << 30)
+        };
+        var byAddress = GpuEngineMetrics.ChooseAdapter(identical, "NVIDIA GeForce RTX 4090", new GpuPciAddress(2, 0, 0));
+        check(byAddress is { Luid: "luid_0x00000000_0x00010900" } &&
+              GpuEngineMetrics.ChooseAdapter(identical, "NVIDIA GeForce RTX 4090", null) == null &&
+              GpuEngineMetrics.ChooseAdapter(identical, "NVIDIA GeForce RTX 4090", new GpuPciAddress(9, 0, 0)) == null,
+            "PCI addresses disambiguate identical GPUs while a name-only match stays rejected");
+
+        var single = new[]
+        {
+            new GpuAdapterCandidate("Intel(R) UHD Graphics 770", "luid_0x00000000_0x0000a1b2", new GpuPciAddress(0, 2, 0), 0UL)
+        };
+        check(GpuEngineMetrics.ChooseAdapter(single, NvidiaMetrics.PlaceholderName, null) is { Description: "Intel(R) UHD Graphics 770" } &&
+              GpuEngineMetrics.ChooseAdapter(single, null, null) is { Luid: "luid_0x00000000_0x0000a1b2" },
+            "Without NVML the placeholder name falls back to the only physical adapter instead of never matching");
+
+        var hybrid = new[]
+        {
+            new GpuAdapterCandidate("Intel(R) UHD Graphics 770", "luid_0x00000000_0x0000a1b2", new GpuPciAddress(0, 2, 0), 0UL),
+            new GpuAdapterCandidate("NVIDIA GeForce RTX 4070 Laptop GPU", "luid_0x00000000_0x000108f9", new GpuPciAddress(1, 0, 0), 8UL << 30)
+        };
+        check(GpuEngineMetrics.ChooseAdapter(hybrid, NvidiaMetrics.PlaceholderName, null) is { Description: "NVIDIA GeForce RTX 4070 Laptop GPU" },
+            "Without NVML a hybrid system prefers the discrete adapter with the most dedicated memory");
+
+        var tie = new[]
+        {
+            new GpuAdapterCandidate("AMD Radeon RX 7900", "luid_0x00000000_0x0000a001", new GpuPciAddress(1, 0, 0), 16UL << 30),
+            new GpuAdapterCandidate("AMD Radeon RX 7900", "luid_0x00000000_0x0000a002", new GpuPciAddress(2, 0, 0), 16UL << 30)
+        };
+        check(GpuEngineMetrics.ChooseAdapter(tie, NvidiaMetrics.PlaceholderName, null) == null &&
+              GpuEngineMetrics.ChooseAdapter(Array.Empty<GpuAdapterCandidate>(), NvidiaMetrics.PlaceholderName, null) == null,
+            "Ambiguous or empty adapter sets never produce a guessed GPU identity");
+
+        var threeCards = new[]
+        {
+            new GpuAdapterCandidate("Intel(R) UHD Graphics", "luid_0x00000000_0x0000b001", new GpuPciAddress(0, 2, 0), 512UL << 20),
+            new GpuAdapterCandidate("USB Display Adapter", "luid_0x00000000_0x0000b002", new GpuPciAddress(0, 3, 0), 512UL << 20),
+            new GpuAdapterCandidate("AMD Radeon RX 7800 XT", "luid_0x00000000_0x0000b003", new GpuPciAddress(3, 0, 0), 16UL << 30)
+        };
+        check(GpuEngineMetrics.ChooseAdapter(threeCards, NvidiaMetrics.PlaceholderName, null) is { Description: "AMD Radeon RX 7800 XT" },
+            "Lower-VRAM ties do not discard a later higher-VRAM discrete GPU");
+
+        byte[] nvmlRaw = new byte[128];
+        System.Text.Encoding.ASCII.GetBytes("0000:01:00.2\0").CopyTo(nvmlRaw, 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(nvmlRaw.AsSpan(20, 4), 1u); // bus
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(nvmlRaw.AsSpan(24, 4), 0u); // device
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(nvmlRaw.AsSpan(28, 4), 0x268410DEu); // pciDeviceId (NOT function)
+        check(NvidiaMetrics.ParseNvmlPciInfo(nvmlRaw) == new GpuPciAddress(1, 0, 2),
+            "NVML PCI parsing reads function from busId instead of misreading pciDeviceId at offset 28");
     }
 }

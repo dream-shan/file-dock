@@ -129,5 +129,18 @@ internal static class Ui
         var button=new Button{Content=text,MinHeight=34,Margin=new Thickness(0,4,0,0),Padding=new Thickness(10,6,10,6)};
         button.Click+=(_,_)=>action();return button;
     }
+    internal static Button Button(string text,Func<Task> action)
+    {
+        var button=new Button{Content=text,MinHeight=34,Margin=new Thickness(0,4,0,0),Padding=new Thickness(10,6,10,6)};
+        bool running=false;
+        button.Click+=async (_,_)=>{
+            if(running)return;
+            running=true;
+            try{await action();}
+            catch(Exception ex){DiagnosticLog.Error("ui-button-async",ex);}
+            finally{running=false;}
+        };
+        return button;
+    }
     internal static ScrollViewer Scroll(object content)=>new(){Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
 }

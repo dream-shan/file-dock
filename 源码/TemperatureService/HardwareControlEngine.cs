@@ -6,6 +6,7 @@ using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace FileDockTemperature;
 
@@ -77,6 +78,14 @@ internal interface ILenovoWmiTransport
     void SetFeatureValue(uint id, int value);
 }
 
+// Optional: a transport that can reuse its WMI objects across one logical read.
+// Without it each value lookup re-enumerates the class, which made a single
+// ReadState issue more than a dozen WMI queries.
+internal interface IWmiBatchSource
+{
+    IDisposable Batch();
+}
+
 // Strict allow-list hardware control engine. Rejects unknown IDs, out-of-range
 // values, misaligned steps and unsafe battery-mode writes before touching WMI.
 internal sealed class HardwareControlEngine
@@ -113,6 +122,26 @@ internal sealed class HardwareControlEngine
 
     internal HardwareControlEngine(ILenovoWmiTransport wmi) => _wmi = wmi;
 
+    // Single source of truth for "a BIOS capability entry we are willing to expose
+    // or write". Rejects negative minimums (a negative bound would later underflow
+    // the `(uint)value` WMI argument), inverted or non-positive ranges and zero
+    // steps, and collapses duplicate ids so a hostile or buggy BIOS table cannot
+    // make one feature appear twice with different bounds.
+    internal static Dictionary<uint, (uint Id, int Min, int Max, int Step, int DefaultValue)> FilterCapabilities(
+        IEnumerable<(uint Id, int Min, int Max, int Step, int DefaultValue)> raw)
+    {
+        var result = new Dictionary<uint, (uint, int, int, int, int)>();
+        if (raw == null) return result;
+        foreach (var cap in raw)
+        {
+            if (!AllowedFeatures.ContainsKey(cap.Id)) continue;
+            if (cap.Min < 0 || cap.Max < cap.Min || cap.Max <= 0 || cap.Step <= 0) continue;
+            if (result.ContainsKey(cap.Id)) continue;
+            result[cap.Id] = cap;
+        }
+        return result;
+    }
+
     internal string HandleCommand(string rawCommand)
     {
         if (string.IsNullOrWhiteSpace(rawCommand) || rawCommand.Length > 512)
@@ -123,6 +152,7 @@ internal sealed class HardwareControlEngine
 
         lock (_gate)
         {
+            using var batch = BeginBatch();
             try
             {
                 return parts[0].ToUpperInvariant() switch
@@ -155,8 +185,8 @@ internal sealed class HardwareControlEngine
         if ((mode == ModePerformance || mode == ModeCustom) && !onAc)
             return ErrorResponse("电池供电下禁止切换到野兽模式或自定义模式，请先接通交流电源。");
 
-        var caps = _wmi.ReadCapabilityData01();
-        if (mode == ModeCustom && !caps.Any(c => AllowedFeatures.ContainsKey(c.Id)))
+        var caps = FilterCapabilities(_wmi.ReadCapabilityData01());
+        if (mode == ModeCustom && caps.Count == 0)
             return ErrorResponse("当前 BIOS 未提供自定义功耗与温控上限表，不支持自定义模式。");
 
         _wmi.SetSmartFanMode(mode);
@@ -193,16 +223,15 @@ internal sealed class HardwareControlEngine
         if (spec.RequiresCustomMode && currentMode != ModeCustom)
             return ErrorResponse("修改自定义功耗或温度上限前，请先切换到「自定义」模式。");
 
-        var cap = _wmi.ReadCapabilityData01().FirstOrDefault(item => item.Id == id);
-        if (cap.Id == 0 || cap.Max < cap.Min)
+        var cap = FilterCapabilities(_wmi.ReadCapabilityData01());
+        if (!cap.TryGetValue(id, out var limit))
             return ErrorResponse($"当前 BIOS 未声明「{spec.Name}」的安全范围，已拒绝写入。");
 
-        if (value < cap.Min || value > cap.Max)
-            return ErrorResponse($"「{spec.Name}」目标值 {value} 超出 BIOS 安全范围 [{cap.Min}, {cap.Max}]。");
+        if (value < limit.Min || value > limit.Max)
+            return ErrorResponse($"「{spec.Name}」目标值 {value} 超出 BIOS 安全范围 [{limit.Min}, {limit.Max}]。");
 
-        int step = cap.Step <= 0 ? 1 : cap.Step;
-        if ((value - cap.Min) % step != 0)
-            return ErrorResponse($"「{spec.Name}」目标值 {value} 未按 BIOS 步长 {step} 对齐。");
+        if ((value - limit.Min) % limit.Step != 0)
+            return ErrorResponse($"「{spec.Name}」目标值 {value} 未按 BIOS 步长 {limit.Step} 对齐。");
 
         _wmi.SetFeatureValue(id, value);
         return FormatState(ReadState($"已更新 {spec.Name} 为 {value}{spec.Unit}。"));
@@ -213,31 +242,74 @@ internal sealed class HardwareControlEngine
         if (!_wmi.HasGameZone())
             return ErrorResponse("本机未检测到受支持的 Lenovo Legion WMI 接口。");
 
+        bool onAc = _wmi.IsAcPowerConnected();
+        var caps = FilterCapabilities(_wmi.ReadCapabilityData01());
+        int? mode = _wmi.GetSmartFanMode();
+        var failures = new List<string>();
+        bool limitsSkipped = false;
+
         if (_wmi.GetFeatureValue(FeatureFanFullSpeed) is { } fullSpeed && fullSpeed != 0)
         {
-            try { _wmi.SetFeatureValue(FeatureFanFullSpeed, 0); }
-            catch { }
+            if (!TryWrite(FeatureFanFullSpeed, 0))
+                failures.Add("全速散热开关");
         }
 
-        var caps = _wmi.ReadCapabilityData01();
-        int? mode = _wmi.GetSmartFanMode();
+        // Custom power/temperature limits are only writable on AC power and only
+        // while the machine is in Custom mode. Attempting them on battery would be
+        // rejected by the BIOS, so report that honestly instead of swallowing it.
         if (mode == ModeCustom)
         {
-            foreach (var cap in caps)
+            if (!onAc)
             {
-                if (!AllowedFeatures.ContainsKey(cap.Id)) continue;
-                if (cap.DefaultValue < cap.Min || cap.DefaultValue > cap.Max) continue;
-                try { _wmi.SetFeatureValue(cap.Id, cap.DefaultValue); }
-                catch { }
+                limitsSkipped = true;
+            }
+            else
+            {
+                foreach (uint id in OrderedFeatureIds)
+                {
+                    if (!caps.TryGetValue(id, out var cap)) continue;
+                    if (cap.DefaultValue < cap.Min || cap.DefaultValue > cap.Max) continue;
+                    if ((cap.DefaultValue - cap.Min) % cap.Step != 0) continue;
+                    if (!TryWrite(id, cap.DefaultValue))
+                        failures.Add(AllowedFeatures[id].Name);
+                }
             }
         }
 
         _wmi.SetSmartFanMode(ModeBalance);
-        return FormatState(ReadState("已恢复 BIOS 默认参数并切回均衡模式。"));
+        return FormatState(ReadState(BuildResetMessage(failures, limitsSkipped)));
+    }
+
+    private static string BuildResetMessage(List<string> failures, bool limitsSkipped)
+    {
+        if (failures.Count == 0 && !limitsSkipped)
+            return "已恢复 BIOS 默认参数并切回均衡模式。";
+        string message = "已切回均衡模式";
+        if (failures.Count > 0)
+            message += "，但以下参数未能恢复默认值：" + string.Join("、", failures);
+        if (limitsSkipped)
+            message += (failures.Count > 0 ? "；" : "，") + "电池供电下未写入功耗上限，请接通电源后重试";
+        return message + "。";
+    }
+
+    private bool TryWrite(uint id, int value)
+    {
+        try
+        {
+            _wmi.SetFeatureValue(id, value);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     internal HardwareControlState ReadState(string? message)
     {
+        // Nested batches are counted by the transport, so a caller that already
+        // opened one (HandleCommand) still gets a single WMI object set.
+        using var batch = BeginBatch();
         if (!_wmi.HasGameZone())
         {
             return new HardwareControlState(false, "", null, false, _wmi.IsAcPowerConnected(),
@@ -253,16 +325,15 @@ internal sealed class HardwareControlEngine
         bool supportsFullSpeed = fullSpeedRaw is 0 or 1;
         bool? fullSpeed = supportsFullSpeed ? fullSpeedRaw == 1 : null;
 
-        var rawCaps = _wmi.ReadCapabilityData01().ToDictionary(c => c.Id, c => c);
+        var rawCaps = FilterCapabilities(_wmi.ReadCapabilityData01());
         var features = new List<HardwareFeatureLimit>();
         foreach (uint id in OrderedFeatureIds)
         {
-            if (!rawCaps.TryGetValue(id, out var cap) || cap.Max < cap.Min || cap.Max <= 0) continue;
+            if (!rawCaps.TryGetValue(id, out var cap)) continue;
             var spec = AllowedFeatures[id];
-            int step = cap.Step <= 0 ? 1 : cap.Step;
             int? current = _wmi.GetFeatureValue(id);
             features.Add(new HardwareFeatureLimit(id, spec.Key, spec.Name, spec.Unit,
-                cap.Min, cap.Max, step, cap.DefaultValue, current));
+                cap.Min, cap.Max, cap.Step, cap.DefaultValue, current));
         }
 
         return new HardwareControlState(
@@ -282,7 +353,19 @@ internal sealed class HardwareControlEngine
 
     private static int? NormalizeRpm(int? rpm) => rpm is > 0 and <= 20000 ? rpm : null;
 
-    private static string Escape(string? text) =>
+    private IDisposable BeginBatch() =>
+        _wmi is IWmiBatchSource source ? source.Batch() : NoopDisposable.Instance;
+
+    private sealed class NoopDisposable : IDisposable
+    {
+        internal static readonly NoopDisposable Instance = new();
+        public void Dispose() { }
+    }
+
+    // Pipe replies are single-line `|`-delimited records, so the payload must not
+    // contain either delimiter. The client reverses the `\\` doubling; `|` becomes
+    // `/` because no user-facing message legitimately needs a pipe character.
+    internal static string Escape(string? text) =>
         (text ?? "").Replace("\\", "\\\\").Replace("|", "/").Replace("\r", " ").Replace("\n", " ");
 
     private static string ErrorResponse(string message) => "ERR|" + Escape(message);
@@ -318,21 +401,80 @@ internal sealed class HardwareControlEngine
     }
 }
 
-internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport
+internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport, IWmiBatchSource
 {
     private const string WmiScope = @"\\.\root\wmi";
+    private const string GameZoneClass = "LENOVO_GAMEZONE_DATA";
+    private const string OtherMethodClass = "LENOVO_OTHER_METHOD";
+
+    // One ReadState used to re-enumerate the same WMI class for every value it
+    // reported (mode, three fan speeds, full-speed flag, eight limits). Inside a
+    // batch the class instances and the capability table are reused, which brings
+    // the whole read down to three queries.
+    private readonly object _cacheGate = new();
+    private ManagementObject? _gameZone;
+    private ManagementObject? _otherMethod;
+    private List<(uint Id, int Min, int Max, int Step, int DefaultValue)>? _capabilities;
+    private int _batchDepth;
+
+    public IDisposable Batch()
+    {
+        lock (_cacheGate) _batchDepth++;
+        return new BatchScope(this);
+    }
+
+    private void EndBatch()
+    {
+        ManagementObject? gameZone, otherMethod;
+        lock (_cacheGate)
+        {
+            if (_batchDepth > 0) _batchDepth--;
+            if (_batchDepth > 0) return;
+            gameZone = _gameZone; otherMethod = _otherMethod;
+            _gameZone = null; _otherMethod = null; _capabilities = null;
+        }
+        try { gameZone?.Dispose(); } catch { }
+        try { otherMethod?.Dispose(); } catch { }
+    }
+
+    private sealed class BatchScope : IDisposable
+    {
+        private WindowsLenovoWmiTransport? _owner;
+        internal BatchScope(WindowsLenovoWmiTransport owner) => _owner = owner;
+        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.EndBatch();
+    }
+
+    // Returns an instance the caller may use but must not dispose when the
+    // transport owns it for the duration of a batch.
+    private ManagementObject? GetInstance(string className, out bool owned)
+    {
+        lock (_cacheGate)
+        {
+            if (_batchDepth > 0 && className is GameZoneClass or OtherMethodClass)
+            {
+                ManagementObject? cached = className == GameZoneClass ? _gameZone : _otherMethod;
+                if (cached == null)
+                {
+                    cached = EnumerateFirst(className);
+                    if (cached == null) { owned = false; return null; }
+                    if (className == GameZoneClass) _gameZone = cached;
+                    else _otherMethod = cached;
+                }
+                owned = false;
+                return cached;
+            }
+            owned = true;
+            return EnumerateFirst(className);
+        }
+    }
 
     public bool HasGameZone()
     {
         try
         {
-            using var searcher = new ManagementObjectSearcher(WmiScope, "SELECT InstanceName FROM LENOVO_GAMEZONE_DATA");
-            using var results = searcher.Get();
-            foreach (ManagementBaseObject obj in results)
-            {
-                using (obj) return true;
-            }
-            return false;
+            var instance = GetInstance(GameZoneClass, out bool owned);
+            try { return instance != null; }
+            finally { if (owned) instance?.Dispose(); }
         }
         catch { return false; }
     }
@@ -351,15 +493,23 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport
 
     public void SetSmartFanMode(int mode)
     {
-        using var instance = GetFirstInstance("LENOVO_GAMEZONE_DATA")
+        var instance = GetInstance(GameZoneClass, out bool owned)
             ?? throw new InvalidOperationException("LENOVO_GAMEZONE_DATA unavailable.");
-        using var parameters = instance.GetMethodParameters("SetSmartFanMode");
-        parameters["Data"] = (uint)mode;
-        using var _ = instance.InvokeMethod("SetSmartFanMode", parameters, null);
+        try
+        {
+            using var parameters = instance.GetMethodParameters("SetSmartFanMode");
+            parameters["Data"] = (uint)mode;
+            using var _ = instance.InvokeMethod("SetSmartFanMode", parameters, null);
+        }
+        finally { if (owned) instance.Dispose(); }
     }
 
     public IReadOnlyList<(uint Id, int Min, int Max, int Step, int DefaultValue)> ReadCapabilityData01()
     {
+        lock (_cacheGate)
+        {
+            if (_capabilities != null) return _capabilities.ToArray();
+        }
         var list = new List<(uint, int, int, int, int)>();
         try
         {
@@ -380,6 +530,10 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport
             }
         }
         catch { }
+        lock (_cacheGate)
+        {
+            if (_batchDepth > 0) _capabilities = list;
+        }
         return list;
     }
 
@@ -387,39 +541,51 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport
     {
         try
         {
-            using var instance = GetFirstInstance("LENOVO_OTHER_METHOD");
+            var instance = GetInstance(OtherMethodClass, out bool owned);
             if (instance == null) return null;
-            using var parameters = instance.GetMethodParameters("GetFeatureValue");
-            parameters["IDs"] = id;
-            using var output = instance.InvokeMethod("GetFeatureValue", parameters, null);
-            return output?["value"] == null ? null : Convert.ToInt32(output["value"], CultureInfo.InvariantCulture);
+            try
+            {
+                using var parameters = instance.GetMethodParameters("GetFeatureValue");
+                parameters["IDs"] = id;
+                using var output = instance.InvokeMethod("GetFeatureValue", parameters, null);
+                return output?["value"] == null ? null : Convert.ToInt32(output["value"], CultureInfo.InvariantCulture);
+            }
+            finally { if (owned) instance.Dispose(); }
         }
         catch { return null; }
     }
 
     public void SetFeatureValue(uint id, int value)
     {
-        using var instance = GetFirstInstance("LENOVO_OTHER_METHOD")
+        var instance = GetInstance(OtherMethodClass, out bool owned)
             ?? throw new InvalidOperationException("LENOVO_OTHER_METHOD unavailable.");
-        using var parameters = instance.GetMethodParameters("SetFeatureValue");
-        parameters["IDs"] = id;
-        parameters["value"] = (uint)value;
-        using var _ = instance.InvokeMethod("SetFeatureValue", parameters, null);
+        try
+        {
+            using var parameters = instance.GetMethodParameters("SetFeatureValue");
+            parameters["IDs"] = id;
+            parameters["value"] = (uint)value;
+            using var _ = instance.InvokeMethod("SetFeatureValue", parameters, null);
+        }
+        finally { if (owned) instance.Dispose(); }
     }
 
-    private static int? InvokeGameZoneOut(string methodName)
+    private int? InvokeGameZoneOut(string methodName)
     {
         try
         {
-            using var instance = GetFirstInstance("LENOVO_GAMEZONE_DATA");
+            var instance = GetInstance(GameZoneClass, out bool owned);
             if (instance == null) return null;
-            using var output = instance.InvokeMethod(methodName, null, null);
-            return output?["Data"] == null ? null : Convert.ToInt32(output["Data"], CultureInfo.InvariantCulture);
+            try
+            {
+                using var output = instance.InvokeMethod(methodName, null, null);
+                return output?["Data"] == null ? null : Convert.ToInt32(output["Data"], CultureInfo.InvariantCulture);
+            }
+            finally { if (owned) instance.Dispose(); }
         }
         catch { return null; }
     }
 
-    private static ManagementObject? GetFirstInstance(string className)
+    private static ManagementObject? EnumerateFirst(string className)
     {
         using var searcher = new ManagementObjectSearcher(WmiScope, $"SELECT * FROM {className}");
         using var results = searcher.Get();

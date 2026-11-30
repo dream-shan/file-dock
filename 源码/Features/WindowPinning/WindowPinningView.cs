@@ -2,6 +2,7 @@ using System;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using FileDockDemo.Contracts;
 
 namespace FileDockDemo.Features.WindowPinning;
@@ -18,6 +19,7 @@ internal sealed class WindowPinningView : IModuleDialog
     private readonly Func<bool,uint,int,string> _save;
     private uint _mods; private int _key;
     private bool _rendering, _subscribed;
+    private DispatcherTimer? _refreshTimer;
     private readonly Expander _pins = new() { Margin = new Thickness(0,12,0,0) };
     private readonly Button _removeAll;
     private readonly StackPanel _toolList = new();
@@ -182,8 +184,23 @@ internal sealed class WindowPinningView : IModuleDialog
         }
         } finally {_rendering=false;}
     }
-    internal void OnShown(){if(!_subscribed){_module.Changed+=Render;_subscribed=true;}Render();}
-    internal void OnHidden(){if(_subscribed){_module.Changed-=Render;_subscribed=false;}}
+    internal void OnShown()
+    {
+        if(!_subscribed){_module.Changed+=Render;_subscribed=true;}
+        // EVENT_OBJECT_REORDER reports the desktop, not the pinned window, so external
+        // unpins are reconciled by a slow poll that only runs while this view is visible.
+        _refreshTimer ??= CreateRefreshTimer();
+        _refreshTimer.Start();
+        Render();
+    }
+    internal void OnHidden(){_refreshTimer?.Stop();if(_subscribed){_module.Changed-=Render;_subscribed=false;}}
+    internal bool AutoRefreshing => _refreshTimer?.IsEnabled == true;
+    private DispatcherTimer CreateRefreshTimer()
+    {
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(2) };
+        timer.Tick += (_, _) => { if (_subscribed) _module.Refresh(); };
+        return timer;
+    }
     public void OnClosed()=>OnHidden();
     public void FocusInitial()=>_shortcut.Focus();
     public void RestoreFocus() { }

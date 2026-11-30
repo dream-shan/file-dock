@@ -23,6 +23,7 @@ internal sealed class NativeWifi:IDisposable
 {
     private readonly Native.ClientHandle _handle;
     private readonly Native.Callback _callback;
+    private bool _registered;
     private const uint RadioOpcode=4,CurrentConnectionOpcode=7,AccessDenied=5,ServiceStopped=1062;
     private const uint ScanComplete=7,ScanFail=8,ConnectionComplete=10;
     private sealed record Notice(Guid Interface,uint Code,uint Mode=0,string? Profile=null,string? Ssid=null,uint Reason=0);
@@ -33,9 +34,15 @@ internal sealed class NativeWifi:IDisposable
     {
         Check(Native.WlanOpenHandle(2,IntPtr.Zero,out _,out _handle));
         _callback=OnNotification;
-        try{if(notifications)Check(Native.WlanRegisterNotification(_handle,8,false,_callback,IntPtr.Zero,IntPtr.Zero,out _));}
+        // Wlanapi may deliver a notice at any moment between registration and
+        // WlanCloseHandle. Rooting the delegate on the handle keeps it alive for exactly
+        // that span, so the GC can never collect a delegate the native side still holds.
+        _handle.NotificationCallback=_callback;
+        try{if(notifications){Check(Native.WlanRegisterNotification(_handle,8,false,_callback,IntPtr.Zero,IntPtr.Zero,out _));_registered=true;}}
         catch{_handle.Dispose();throw;}
     }
+
+    internal bool KeepsCallbackRooted=>!_handle.IsClosed&&_handle.NotificationCallback!=null;
 
     private void OnNotification(ref Native.Notification data,IntPtr context)
     {
@@ -284,12 +291,26 @@ internal sealed class NativeWifi:IDisposable
         });
     }
 
-    public void Dispose(){_handle.Dispose();GC.KeepAlive(_callback);}
+    public void Dispose()
+    {
+        // Unregister before closing so no new native callback starts while the handle goes
+        // away. Never call this from the notification thread: WlanCloseHandle waits for
+        // in-flight callbacks and would deadlock against itself.
+        if(_registered&&!_handle.IsInvalid&&!_handle.IsClosed)
+        {
+            try{Native.WlanRegisterNotification(_handle,8,false,null,IntPtr.Zero,IntPtr.Zero,out _);}catch(Exception){}
+            _registered=false;
+        }
+        _handle.Dispose();
+        GC.KeepAlive(_callback);
+    }
 
     private static class Native
     {
         internal sealed class ClientHandle:SafeHandleZeroOrMinusOneIsInvalid
         {
+            // Keeps the managed notification delegate reachable until WlanCloseHandle.
+            internal Callback? NotificationCallback;
             public ClientHandle():base(true){}
             protected override bool ReleaseHandle()=>WlanCloseHandle(handle,IntPtr.Zero)==0;
         }
@@ -322,7 +343,7 @@ internal sealed class NativeWifi:IDisposable
         [DllImport("wlanapi.dll")]internal static extern uint WlanOpenHandle(uint version,IntPtr reserved,out uint negotiated,out ClientHandle handle);
         [DllImport("wlanapi.dll")]internal static extern uint WlanCloseHandle(IntPtr handle,IntPtr reserved);
         [DllImport("wlanapi.dll")]internal static extern void WlanFreeMemory(IntPtr memory);
-        [DllImport("wlanapi.dll")]internal static extern uint WlanRegisterNotification(ClientHandle handle,uint source,[MarshalAs(UnmanagedType.Bool)]bool ignoreDuplicates,Callback callback,IntPtr context,IntPtr reserved,out uint previous);
+        [DllImport("wlanapi.dll")]internal static extern uint WlanRegisterNotification(ClientHandle handle,uint source,[MarshalAs(UnmanagedType.Bool)]bool ignoreDuplicates,Callback? callback,IntPtr context,IntPtr reserved,out uint previous);
         [DllImport("wlanapi.dll")]internal static extern uint WlanEnumInterfaces(ClientHandle handle,IntPtr reserved,out IntPtr list);
         [DllImport("wlanapi.dll")]internal static extern uint WlanQueryInterface(ClientHandle handle,ref Guid id,uint opcode,IntPtr reserved,out uint size,out IntPtr data,IntPtr valueType);
         [DllImport("wlanapi.dll")]internal static extern uint WlanSetInterface(ClientHandle handle,ref Guid id,uint opcode,uint size,ref RadioState data,IntPtr reserved);

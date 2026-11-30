@@ -18,6 +18,7 @@ internal sealed class ControlCenterView : UserControl,IDisposable
     private readonly AudioLevelRow _output,_microphone;
     private readonly ComboBox _outputs=new(),_microphones=new();
     private readonly Dictionary<AudioTarget,int> _pending=new();
+    private readonly Dictionary<AudioTarget,(int Value,long Until)> _inflight=new();
     private readonly Dictionary<string,AudioLevelRow> _sessions=new();
     private readonly DispatcherTimer _writeTimer;
     private readonly Button _sessionsButton;
@@ -86,11 +87,11 @@ internal sealed class ControlCenterView : UserControl,IDisposable
             string? id=device.Id.Length==0?null:device.Id;if(input)_chosenMic=id;else _chosenOutput=id;_audio.SelectDevice(input,id);
         };panel.Children.Add(combo);
     }
-    private bool HasPending(AudioTarget target)=>_pending.ContainsKey(target);
-    private void QueueVolume(AudioTarget target,int value){_pending[target]=value;_writeTimer.Stop();_writeTimer.Start();}
+    private bool HasPending(AudioTarget target)=>_pending.ContainsKey(target)||(_inflight.TryGetValue(target,out var state)&&Environment.TickCount64<state.Until);
+    private void QueueVolume(AudioTarget target,int value){_pending[target]=value;_inflight.Remove(target);_writeTimer.Stop();_writeTimer.Start();}
     private void SetMute(AudioTarget target,bool mute){_audio.SetLevel(target,mute:mute);}
-    private void Flush(){_writeTimer.Stop();foreach(var pair in _pending)_audio.SetLevel(pair.Key,volume:pair.Value);_pending.Clear();_brightness?.Flush();}
-    private void CancelPending(){_writeTimer.Stop();_pending.Clear();_brightness?.Cancel();}
+    private void Flush(){_writeTimer.Stop();long until=Environment.TickCount64+600;foreach(var pair in _pending){_inflight[pair.Key]=(pair.Value,until);_audio.SetLevel(pair.Key,volume:pair.Value);}_pending.Clear();_brightness?.Flush();}
+    private void CancelPending(){_writeTimer.Stop();_pending.Clear();_inflight.Clear();_brightness?.Cancel();}
     internal void SetPaused(bool paused){if(_paused==paused||_disposed)return;_paused=paused;SyncActivity();}
     private void SyncActivity(){bool active=IsVisible&&!_paused;if(!active)CancelPending();SetActive(active);}
     private void SetActive(bool active){_audio.SetActive(active);_brightnessController?.SetActive(active);_powerController?.SetActive(active);_hardwareController?.SetActive(active);_wireless?.SetActive(active);}
@@ -126,6 +127,15 @@ internal sealed class ControlCenterView : UserControl,IDisposable
     private void Render(AudioSnapshot snapshot)
     {
         if(_disposed)return;
+        long now=Environment.TickCount64;
+        foreach(var pair in _inflight.ToArray())
+        {
+            AudioLevel? current=snapshot.Output?.Target==pair.Key?snapshot.Output
+                :snapshot.Microphone?.Target==pair.Key?snapshot.Microphone
+                :snapshot.Sessions.FirstOrDefault(s=>s.Target==pair.Key);
+            if(now>=pair.Value.Until||snapshot.Error!=null||current==null||current.Error!=null||current.Volume==pair.Value.Value)
+                _inflight.Remove(pair.Key);
+        }
         _output.Bind(snapshot.Output);_microphone.Bind(snapshot.Microphone);
         _status.Text=snapshot.Error??snapshot.Output?.Error??snapshot.Microphone?.Error??"";
         _sessionsButton.Content=$"应用音量（{snapshot.Sessions.Count}）  ›";
@@ -144,7 +154,7 @@ internal sealed class ControlCenterView : UserControl,IDisposable
         foreach(var level in snapshot.Sessions)
         {
             string id=level.Target.SessionId!;
-            if(!_sessions.TryGetValue(id,out var row)){row=new AudioLevelRow(level.Name,QueueVolume,SetMute,Flush,HasPending);_sessions.Add(id,row);_sessionPanel.Children.Add(row);}
+            if(!_sessions.TryGetValue(id,out var row)){row=new AudioLevelRow(level.Name,QueueVolume,SetMute,Flush,HasPending,hideTitle:true);_sessions.Add(id,row);_sessionPanel.Children.Add(row);}
             row.Bind(level);
         }
         if(_sessions.Count==0)
@@ -170,7 +180,7 @@ internal sealed class AudioLevelRow : Border
     private readonly bool _isMic;
     private AudioLevel? _level;
     private bool _updating;
-    internal AudioLevelRow(string title,Action<AudioTarget,int> volume,Action<AudioTarget,bool> mute,Action flush,Func<AudioTarget,bool> pending,bool isMic=false)
+    internal AudioLevelRow(string title,Action<AudioTarget,int> volume,Action<AudioTarget,bool> mute,Action flush,Func<AudioTarget,bool> pending,bool isMic=false,bool hideTitle=false)
     {
         _pending=pending;_isMic=isMic;
         CornerRadius=new CornerRadius(14);BorderThickness=new Thickness(1);Padding=new Thickness(11,8,11,9);Margin=new Thickness(0,0,0,8);
@@ -178,8 +188,21 @@ internal sealed class AudioLevelRow : Border
         var stack=new StackPanel();Child=stack;
         var heading=new Grid{Margin=new Thickness(0,0,0,7)};
         heading.ColumnDefinitions.Add(new(){Width=GridLength.Auto});heading.ColumnDefinitions.Add(new());heading.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        var titleText=Ui.Text(title,12.5);titleText.FontWeight=FontWeights.SemiBold;titleText.Margin=new Thickness(0);heading.Children.Add(titleText);
-        _name.Margin=new Thickness(7,0,6,0);_name.VerticalAlignment=VerticalAlignment.Center;_name.TextTrimming=TextTrimming.CharacterEllipsis;_name.TextWrapping=TextWrapping.NoWrap;_name.SetResourceReference(TextBlock.ForegroundProperty,"Muted");Grid.SetColumn(_name,1);heading.Children.Add(_name);
+        var titleText=Ui.Text(title,12.5);titleText.FontWeight=FontWeights.SemiBold;titleText.Margin=new Thickness(0);
+        if(!hideTitle)heading.Children.Add(titleText);
+        _name.Margin=new Thickness(7,0,6,0);_name.VerticalAlignment=VerticalAlignment.Center;_name.TextTrimming=TextTrimming.CharacterEllipsis;_name.TextWrapping=TextWrapping.NoWrap;
+        if(hideTitle)
+        {
+            // Application rows carry the app name only: the caller already passes it
+            // as the title, so rendering both duplicated the name on every row.
+            _name.Margin=new Thickness(0,0,6,0);_name.FontSize=12.5;_name.FontWeight=FontWeights.SemiBold;
+            _name.SetResourceReference(TextBlock.ForegroundProperty,"Ink");Grid.SetColumnSpan(_name,2);
+        }
+        else
+        {
+            _name.SetResourceReference(TextBlock.ForegroundProperty,"Muted");Grid.SetColumn(_name,1);
+        }
+        heading.Children.Add(_name);
         _percent.FontWeight=FontWeights.SemiBold;_percent.Margin=new Thickness(0);_percent.VerticalAlignment=VerticalAlignment.Center;_percent.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
         System.Windows.Documents.Typography.SetNumeralAlignment(_percent,FontNumeralAlignment.Tabular);Grid.SetColumn(_percent,2);heading.Children.Add(_percent);
         stack.Children.Add(heading);

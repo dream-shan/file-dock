@@ -1,11 +1,15 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Security.Principal;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace FileDockDemo.Features.ControlCenter;
 
@@ -52,6 +56,7 @@ internal sealed record HardwareControlSnapshot(
 
 public sealed class HardwarePerformancePreset
 {
+    internal const int MaxCount = 32;
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Name { get; set; } = "";
     public string VendorFamily { get; set; } = "";
@@ -91,7 +96,7 @@ public sealed class HardwarePerformancePreset
     {
         state.HardwarePresets ??= [];
         var ids = new HashSet<string>(StringComparer.Ordinal);
-        if (state.HardwarePresets.Count > 32 ||
+        if (state.HardwarePresets.Count > MaxCount ||
             state.HardwarePresets.Any(p => p == null || !p.Valid() || !ids.Add(p.Id)))
             throw new InvalidDataException("硬件性能预设配置无效。");
     }
@@ -103,6 +108,28 @@ internal interface IHardwareServiceClient
     HardwareControlSnapshot SetMode(int mode);
     HardwareControlSnapshot SetFeature(uint featureId, int value);
     HardwareControlSnapshot ResetDefaults();
+}
+
+// Write replies carry the user-facing result, but the control channel always follows a
+// command with a plain READ whose reply has no message. Hold the last write text and fold
+// it into exactly one following read so the panel can replace "正在切换…" with the outcome.
+internal sealed class HardwareWriteFeedback
+{
+    private string? _pending;
+
+    internal void Record(HardwareControlSnapshot response)
+    {
+        string? message = response.Message;
+        _pending = string.IsNullOrWhiteSpace(message) ? null : message;
+    }
+
+    internal void Clear() => Interlocked.Exchange(ref _pending, null);
+
+    internal HardwareControlSnapshot Apply(HardwareControlSnapshot read)
+    {
+        string? message = Interlocked.Exchange(ref _pending, null);
+        return message == null || !read.Ready ? read : read with { Message = message };
+    }
 }
 
 internal static class HardwareFeatureCatalog
@@ -141,7 +168,7 @@ internal static class HardwareFeatureCatalog
             throw new InvalidDataException("提权服务未返回有效数据。");
         string trimmed = line.Trim();
         if (trimmed.StartsWith("ERR|", StringComparison.Ordinal))
-            throw new InvalidOperationException(trimmed[4..]);
+            throw new InvalidOperationException(Unescape(trimmed[4..]));
         if (!trimmed.StartsWith("OK|STATE|", StringComparison.Ordinal))
             throw new InvalidDataException("提权服务返回格式无法识别。");
 
@@ -150,7 +177,7 @@ internal static class HardwareFeatureCatalog
             throw new InvalidDataException("提权服务返回字段不完整。");
 
         bool supported = fields[2] == "1";
-        string vendorFamily = fields[3];
+        string vendorFamily = Unescape(fields[3]);
         int? mode = TryInt(fields[4]);
         bool supportsCustom = fields[5] == "1";
         bool onAc = fields[6] == "1";
@@ -159,7 +186,7 @@ internal static class HardwareFeatureCatalog
         int? fanMax = TryInt(fields[9]);
         bool supportsFullSpeed = fields[10] == "1";
         bool? fullSpeed = fields[11].Length == 0 ? null : fields[11] == "1";
-        string? message = fields[12].Length == 0 ? null : fields[12];
+        string? message = fields[12].Length == 0 ? null : Unescape(fields[12]);
         var features = new List<HardwareControlFeature>();
 
         if (fields[13].Length > 0)
@@ -193,18 +220,43 @@ internal static class HardwareFeatureCatalog
 
     private static int? TryInt(string text) =>
         int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : null;
+
+    // The service escapes `\` as `\\` so a single-line reply stays unambiguous even
+    // when a message mentions a Windows path. Undo exactly that doubling; any other
+    // backslash is left untouched so plain text is never mangled.
+    internal static string Unescape(string? text)
+    {
+        if (string.IsNullOrEmpty(text) || text.IndexOf('\\') < 0) return text ?? "";
+        var sb = new StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '\\' && i + 1 < text.Length && text[i + 1] == '\\')
+            {
+                sb.Append('\\');
+                i++;
+                continue;
+            }
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
 }
 
 internal sealed class NamedPipeHardwareServiceClient : IHardwareServiceClient
 {
     internal const string PipeName = "FileDock.HardwareControl.v1";
+    internal const int MaxResponseBytes = 16 * 1024;
     private static readonly UTF8Encoding Utf8 = new(false);
 
     public HardwareControlSnapshot Read()
     {
         try { return HardwareFeatureCatalog.ParseResponse(Send("READ")); }
-        catch (TimeoutException) { return HardwareControlSnapshot.Unavailable("本机提权服务未安装或尚未更新到 6.2。"); }
-        catch (IOException) { return HardwareControlSnapshot.Unavailable("无法连接到本机提权服务，请确认服务已更新并运行。"); }
+        catch (TimeoutException) { return HardwareControlSnapshot.Unavailable("本机提权服务未安装、未响应或尚未更新到 6.2。"); }
+        catch (InvalidOperationException ex) { return HardwareControlSnapshot.Unavailable(ex.Message); }
+        catch (InvalidDataException ex) { return HardwareControlSnapshot.Unavailable(ex.Message); }
+        catch (IOException ex) { return HardwareControlSnapshot.Unavailable(string.IsNullOrWhiteSpace(ex.Message) ? "无法连接到本机提权服务，请确认服务已更新并运行。" : ex.Message); }
+        catch (Win32Exception) { return HardwareControlSnapshot.Unavailable("无法验证本机提权服务身份，请确认服务已更新并运行。"); }
         catch (UnauthorizedAccessException) { return HardwareControlSnapshot.Unavailable("本机提权服务访问被拒绝。"); }
     }
 
@@ -219,15 +271,76 @@ internal sealed class NamedPipeHardwareServiceClient : IHardwareServiceClient
 
     private static string Send(string command)
     {
-        using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.None);
-        pipe.Connect(1200);
-        byte[] request = Utf8.GetBytes(command + "\n");
-        pipe.Write(request, 0, request.Length);
-        pipe.Flush();
-        using var reader = new StreamReader(pipe, Utf8, false, 1024, leaveOpen: true);
-        string? line = reader.ReadLine();
-        if (string.IsNullOrWhiteSpace(line))
-            throw new IOException("提权服务未返回响应。");
-        return line;
+        using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        return SendToPipeAsync(pipe, command, TemperatureClient.AuthenticateService,
+            TimeSpan.FromMilliseconds(1200), TimeSpan.FromSeconds(8), MaxResponseBytes).GetAwaiter().GetResult();
+    }
+
+    // Tests supply a private pipe and verifier; production always authenticates the
+    // server against SCM before transmitting commands and bounds wait time and payload size.
+    internal static async Task<string> SendToPipeAsync(
+        NamedPipeClientStream pipe,
+        string command,
+        Action<NamedPipeClientStream> authenticate,
+        TimeSpan connectTimeout,
+        TimeSpan totalTimeout,
+        int maxResponseBytes = MaxResponseBytes,
+        CancellationToken cancellationToken = default)
+    {
+        using var totalDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        totalDeadline.CancelAfter(totalTimeout);
+        try
+        {
+            using (var connectDeadline = CancellationTokenSource.CreateLinkedTokenSource(totalDeadline.Token))
+            {
+                connectDeadline.CancelAfter(connectTimeout);
+                await pipe.ConnectAsync(connectDeadline.Token).ConfigureAwait(false);
+            }
+            totalDeadline.Token.ThrowIfCancellationRequested();
+            authenticate(pipe);
+            totalDeadline.Token.ThrowIfCancellationRequested();
+
+            byte[] request = Utf8.GetBytes(command + "\n");
+            await pipe.WriteAsync(request, totalDeadline.Token).ConfigureAwait(false);
+            await pipe.FlushAsync(totalDeadline.Token).ConfigureAwait(false);
+
+            string line = await ReadLineBoundedAsync(pipe, maxResponseBytes, totalDeadline.Token).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(line))
+                throw new IOException("提权服务未返回响应。");
+            return line;
+        }
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("提权服务响应超时。", error);
+        }
+    }
+
+    internal static async Task<string> ReadLineBoundedAsync(Stream stream, int maxBytes, CancellationToken cancellationToken)
+    {
+        // Block reads instead of one ReadAsync per byte; the service writes exactly
+        // one line per reply, so trailing data in the same block is a protocol error.
+        var block = new byte[256];
+        var bytes = new List<byte>(256);
+        int received = 0;
+        while (true)
+        {
+            int read = await stream.ReadAsync(block.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (read == 0) break;
+            int end = Array.IndexOf(block, (byte)'\n', 0, read);
+            int take = end < 0 ? read : end;
+            for (int index = 0; index < take; index++)
+            {
+                if (++received > maxBytes)
+                    throw new InvalidDataException("提权服务返回数据超过允许上限。");
+                byte value = block[index];
+                if (value == (byte)'\r') continue;
+                bytes.Add(value);
+            }
+            if (end < 0) continue;
+            if (end + 1 < read) throw new InvalidDataException("提权服务一次返回了多行数据。");
+            break;
+        }
+        return Utf8.GetString(bytes.ToArray());
     }
 }

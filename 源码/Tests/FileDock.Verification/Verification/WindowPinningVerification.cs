@@ -22,11 +22,22 @@ internal static class WindowPinningVerification
     {
         internal readonly Dictionary<IntPtr,PinTarget> Targets=new();
         internal readonly HashSet<IntPtr> Top=new();
+        internal readonly HashSet<IntPtr> Hung=new();
         internal bool Fail;
         internal int Writes;
         public PinTarget? Inspect(IntPtr h)=>Targets.GetValueOrDefault(h);
         public bool IsTopmost(IntPtr h)=>Top.Contains(h);
-        public bool SetTopmost(IntPtr h,bool value){Writes++;if(Fail)return false;if(value)Top.Add(h);else Top.Remove(h);return true;}
+        public bool IsHung(IntPtr h)=>Hung.Contains(h);
+        public bool SetTopmost(IntPtr h,bool value)
+        {
+            Writes++;
+            if(Fail)return false;
+            // Simulate SWP_ASYNCWINDOWPOS on a hung window: call succeeds asynchronously
+            // without synchronously flipping WS_EX_TOPMOST until the target pumps messages.
+            if(Hung.Contains(h))return true;
+            if(value)Top.Add(h);else Top.Remove(h);
+            return true;
+        }
     }
     internal static void Run(MainWindow host,string directory,Action<bool,string> check)
     {
@@ -34,6 +45,23 @@ internal static class WindowPinningVerification
         desktop.Targets[a]=new(a,1,2,"test","教程窗口");desktop.Targets[b]=new(b,2,3,"test","文字窗口");
         using var module=new WindowPinningModule(desktop,false);
         check(module.Toggle(IntPtr.Zero).Contains("不可")&&desktop.Writes==0,"Pinning rejects invalid targets without changing desktop");
+        var observed=new List<(uint Min,uint Max,uint Flags)>();
+        WindowPinningModule.HookObserver=(min,max,flags)=>observed.Add((min,max,flags));
+        try
+        {
+            using(var watched=new WindowPinningModule(desktop,true))
+            {
+                watched.Toggle(a);
+                check(observed.Count==2&&observed.All(o=>o.Flags==2&&o.Min==o.Max)&&
+                    observed.Select(o=>o.Min).OrderBy(v=>v).SequenceEqual(new uint[]{0x8001,0x800C}),
+                    "Window pinning watches only destroy and name-change events and skips its own process");
+                check(watched.Hooked,"Pinning installs native hooks only while windows are managed");
+                watched.RestoreAll();
+                check(!watched.Hooked,"Removing the last pin releases both native hooks");
+            }
+            check(!observed.Any(o=>o.Min is 0x800A or 0x800B),"Window pinning never subscribes to desktop-wide state or location events");
+        }
+        finally{WindowPinningModule.HookObserver=null;desktop.Writes=0;}
         module.Toggle(a);module.Toggle(b);
         check(module.Items.Count==2&&desktop.Top.Count==2,"Pinning manages multiple independent windows");
         desktop.Fail=true;module.Remove(a);
@@ -62,8 +90,10 @@ internal static class WindowPinningVerification
         details.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
         check(picks==1 && FindControls<System.Windows.Controls.Expander>(surface).Any(e=>e.IsExpanded && e.Header?.ToString()?.StartsWith("已置顶")==true),"Details control opens the pinned list without selecting a window");
         var pins=FindControls<System.Windows.Controls.Expander>(surface).First();view.OnShown();
+        check(view.AutoRefreshing,"A visible pin manager polls external unpins on a slow timer");
         module.Remove(b);check(Equals(pins.Header,"已置顶 0 个窗口"),"Visible tools card refreshes pinned window count");
-        view.OnHidden();module.Toggle(b);check(Equals(pins.Header,"已置顶 0 个窗口"),"Hidden tools card pauses window-list updates");
+        view.OnHidden();check(!view.AutoRefreshing,"A hidden pin manager stops the unpin poll");
+        module.Toggle(b);check(Equals(pins.Header,"已置顶 0 个窗口"),"Hidden tools card pauses window-list updates");
         view.OnShown();check(Equals(pins.Header,"已置顶 1 个窗口"),"Returning to tools refreshes the pinned window count");
         var back=FindControls<System.Windows.Controls.Button>(surface).Single(b=>Equals(b.Content,"← 工具"));
         back.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
@@ -91,5 +121,25 @@ internal static class WindowPinningVerification
         check(!loaded.WindowPinHotkeyEnabled&&loaded.WindowPinModifiers==6&&loaded.WindowPinKey==0x50,"Custom pin shortcut persists through existing storage");
         state.WindowPinKey=-1;store.Save(state);check(store.Load().WindowPinKey==0x54,"Invalid persisted pin shortcut normalizes safely");
         module.Dispose();check(!desktop.Top.Contains(b),"Module disposal restores only owned windows");
+
+        check((PinNative.TopmostFlags(true) & 0x4000u) == 0x4000u && (PinNative.TopmostFlags(true) & 0x0400u) == 0 &&
+              (PinNative.TopmostFlags(false) & 0x4000u) == 0,
+            "Hung-window topmost calls use SWP_ASYNCWINDOWPOS (0x4000) rather than SWP_NOSENDCHANGING (0x0400)");
+        var hungDesktop = new Desktop();
+        var hungHwnd = new IntPtr(300);
+        hungDesktop.Targets[hungHwnd] = new(hungHwnd, 5, 6, "hung", "卡死窗口");
+        using var hungModule = new WindowPinningModule(hungDesktop, false);
+        hungDesktop.Hung.Add(hungHwnd);
+        hungModule.Toggle(hungHwnd);
+        check(hungModule.Items.Count == 0 && hungDesktop.Writes == 0,
+            "Pinning refuses to take ownership of an already-hung window");
+        hungDesktop.Hung.Remove(hungHwnd);
+        hungModule.Toggle(hungHwnd);
+        hungDesktop.Hung.Add(hungHwnd);
+        hungModule.Refresh();
+        int writesBeforeRestore = hungDesktop.Writes;
+        int remaining = hungModule.RestoreAll();
+        check(remaining == 0 && hungDesktop.Writes == writesBeforeRestore + 1,
+            "A pinned window that becomes hung is retained across refresh and still receives async unpin on restore");
     }
 }

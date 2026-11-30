@@ -40,7 +40,7 @@ internal sealed class StateSaveCoordinator : IDisposable
             await Task.Delay(400, token);
             await _gate.WaitAsync(token);
             try { if (!_disposed && HasPendingSettings) await WriteAsync(_state.Copy(), _requested); }
-            finally { _gate.Release(); }
+            finally { try { _gate.Release(); } catch (ObjectDisposedException) { } }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) { if (!_disposed) _report(error); }
@@ -68,7 +68,7 @@ internal sealed class StateSaveCoordinator : IDisposable
             return true;
         }
         catch (Exception error) { if (!_disposed) _report(error); return false; }
-        finally { _gate.Release(); }
+        finally { try { _gate.Release(); } catch (ObjectDisposedException) { } }
     }
 
     internal async Task<bool> FlushAsync()
@@ -78,7 +78,7 @@ internal sealed class StateSaveCoordinator : IDisposable
         await _gate.WaitAsync();
         try { return !_disposed && await WriteAsync(_state.Copy(), _requested); }
         catch (Exception error) { if (!_disposed) _report(error); return false; }
-        finally { _gate.Release(); }
+        finally { try { _gate.Release(); } catch (ObjectDisposedException) { } }
     }
 
     internal async Task<bool> FlushForExitAsync(Func<SaveExitChoice> choose)
@@ -114,5 +114,6 @@ internal sealed class StateSaveCoordinator : IDisposable
         if (_disposed) return;
         _disposed = true;
         CancelDebounce();
+        try { _gate.Dispose(); } catch (ObjectDisposedException) { }
     }
 }

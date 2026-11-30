@@ -74,7 +74,15 @@ internal sealed class WindowsPowerBackend:IPowerBackend
             string name=id.ToString();
             if((result==0||result==234)&&length>0&&length<=65536)
             {
-                var text=new byte[length];if(Native.PowerReadFriendlyName(IntPtr.Zero,ref id,IntPtr.Zero,IntPtr.Zero,text,ref length)==0)name=Encoding.Unicode.GetString(text).TrimEnd('\0');
+                var text=new byte[length];uint written=length;
+                // Decode only the bytes the second call actually wrote: the buffer
+                // is sized from the first call and can be larger than the final
+                // string, which used to append trailing garbage.
+                if(Native.PowerReadFriendlyName(IntPtr.Zero,ref id,IntPtr.Zero,IntPtr.Zero,text,ref written)==0&&written>=2)
+                {
+                    int count=(int)Math.Min(written,(uint)text.Length)&~1;
+                    if(count>0)name=Encoding.Unicode.GetString(text,0,count).TrimEnd('\0');
+                }
             }
             plans.Add(new(id,name));
         }

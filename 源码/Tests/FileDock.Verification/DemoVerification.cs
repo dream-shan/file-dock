@@ -53,6 +53,7 @@ internal static class DemoVerification
         await AppMappingUiVerification.Run(window,directory,Check);
         AppMenuCatalogVerification.Run(Check);
         await MenuShortcutVerification.Run(directory,Check);
+        await AppMenuReadRegression.Run(window,directory,Check);
         await AppReadUiVerification.Run(window,directory,Check);
         InstalledAppDiscoveryVerification.Run(Check);
         InstalledSourcesVerification.Run(Check);
@@ -67,6 +68,7 @@ internal static class DemoVerification
         await FilePreviewVerification.VerifyFocus(window,directory,Check);
         await FilePreviewNavigationVerification.Run(window,directory,Check);
         MarkdownPreviewVerification.Run(Check);
+        await ImagePreviewVerification.Run(directory,Check);
         await ApplicationsVerification.Run(window,directory,Check);
         window.SelectPage("Files",false);
         bool IsUtilityWindow(Window target)
@@ -97,11 +99,15 @@ internal static class DemoVerification
         Check(recovered.Pins.Count == 4, "Recover corrupt configuration from backup");
         window.Storage.Save(recovered);
         Check(window.Storage.Load().Pins.Count == 4, "Save after backup recovery");
-        string shortcut = Path.Combine(fixture, "启动参数验证.lnk"), marker = Path.Combine(fixture, "launch-result.txt");
-        CreateProbeShortcut(shortcut, marker, fixture);
-        FileService.Open(shortcut);
-        for (int i = 0; i < 60 && !File.Exists(marker); i++) await Task.Delay(100);
-        Check(File.Exists(marker) && FileService.NormalizeKey(File.ReadAllText(marker)) == FileService.NormalizeKey(fixture), "Shell opens shortcut preserving arguments and working directory");
+        string shortcut = Path.Combine(fixture, "启动参数验证.lnk");
+        using (var shortcutProbe = new LaunchProbeSession())
+        {
+            CreateProbeShortcut(shortcut, shortcutProbe.BuildArguments("快捷方式中文参数"), fixture);
+            FileService.Open(shortcut);
+            var launched = await shortcutProbe.WaitAsync(TimeSpan.FromSeconds(6));
+            Check(launched is var (cwd, payload) && FileService.NormalizeKey(cwd) == FileService.NormalizeKey(fixture) && payload == "快捷方式中文参数",
+                "Shell opens shortcut preserving arguments and working directory");
+        }
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         window.SetStatus("演示界面 · 单击打开，右键管理");
         SaveRender(window, Path.Combine(directory, "ui-standard.png"));
@@ -127,8 +133,8 @@ internal static class DemoVerification
         File.WriteAllText(browserBudget, "项目,金额\n资料,20\n");
         File.WriteAllText(extensionless, "这是无扩展名的文件。");
         string browserShortcut = Path.Combine(project, "启动验证.lnk");
-        string browserMarker = Path.Combine(fixture, "browser-launch-result.txt");
-        CreateProbeShortcut(browserShortcut, browserMarker, project);
+        using var browserProbe = new LaunchProbeSession();
+        CreateProbeShortcut(browserShortcut, browserProbe.BuildArguments("文件夹内快捷方式参数"), project);
         bool AtFolder(string path) => window.CurrentFolderPath != null && FileService.NormalizeKey(window.CurrentFolderPath) == FileService.NormalizeKey(path);
         EntryView[] FolderEntries() => window.FolderList.Items.Cast<EntryView>().ToArray();
         EntryView FolderEntry(string path) => FolderEntries().Single(e => FileService.NormalizeKey(e.Path) == FileService.NormalizeKey(path));
@@ -198,8 +204,9 @@ internal static class DemoVerification
         await window.NavigateToFolderAsync(project);
         if (!window.State.KeepOpen) window.KeepOpenButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await window.OpenEntryAsync(FolderEntry(browserShortcut));
-        for (int i = 0; i < 60 && !File.Exists(browserMarker); i++) await Task.Delay(100);
-        Check(File.Exists(browserMarker) && FileService.NormalizeKey(File.ReadAllText(browserMarker)) == FileService.NormalizeKey(project),
+        var browserLaunched = await browserProbe.WaitAsync(TimeSpan.FromSeconds(6));
+        Check(browserLaunched is var (browserCwd, browserPayload) &&
+            FileService.NormalizeKey(browserCwd) == FileService.NormalizeKey(project) && browserPayload == "文件夹内快捷方式参数",
             "Opening a shortcut from folder contents preserves launch arguments and working directory");
         Check(AtFolder(project) && window.IsVisible && window.BrowserPanel.Visibility == Visibility.Visible,
             "Opening a file preserves the browsed folder when keep-open is enabled");
@@ -238,7 +245,8 @@ internal static class DemoVerification
         foreach (string path in new[] { currentNote, deepNote, duplicateA, duplicateB, budgetExplanation, foundFolderNote })
             File.WriteAllText(path, "递归搜索自动验证。\n");
         string recursiveShortcut = Path.Combine(deep, "递归启动验证.lnk");
-        File.Copy(browserShortcut, recursiveShortcut);
+        using var recursiveProbe = new LaunchProbeSession();
+        CreateProbeShortcut(recursiveShortcut, recursiveProbe.BuildArguments("递归快捷方式参数"), project);
 
         async Task SearchTree(string query)
         {
@@ -314,10 +322,10 @@ internal static class DemoVerification
             "A search result retains the original entry boundary after repeated up actions");
         await window.NavigateToFolderAsync(searchRoot);
         await SearchTree("递归启动验证");
-        File.Delete(browserMarker);
         await window.OpenEntryAsync(FolderEntry(recursiveShortcut));
-        for (int i = 0; i < 60 && !File.Exists(browserMarker); i++) await Task.Delay(100);
-        Check(File.Exists(browserMarker) && FileService.NormalizeKey(File.ReadAllText(browserMarker)) == FileService.NormalizeKey(project),
+        var recursiveLaunched = await recursiveProbe.WaitAsync(TimeSpan.FromSeconds(6));
+        Check(recursiveLaunched is var (recursiveCwd, recursivePayload) &&
+            FileService.NormalizeKey(recursiveCwd) == FileService.NormalizeKey(project) && recursivePayload == "递归快捷方式参数",
             "Opening a recursive file result preserves shortcut arguments and working directory");
 
         window.SearchBox.Text = "共享预算";
@@ -436,6 +444,49 @@ internal static class DemoVerification
         Check(limitedSearch.Items.Count == 1000 && limitedSearch.Truncated,
             "Recursive search bounds results at 1000 and reports an incomplete traversal");
 
+        string buriedPng = Path.Combine(limitRoot, "zz-上限匹配.png");
+        string buriedTif = Path.Combine(limitRoot, "zz-上限匹配.tif");
+        File.WriteAllText(buriedPng, "");
+        File.WriteAllText(buriedTif, "");
+        try
+        {
+            var imageOnly = await FolderSearchService.SearchAsync(limitRoot, "上限匹配", FolderSearchService.KindFor("图片"), CancellationToken.None);
+            Check(imageOnly.Items.Count == 2 && !imageOnly.Truncated,
+                "Pushed-down image filter finds PNG/TIF files even when over 1000 text files share the same keyword");
+        }
+        finally
+        {
+            if (File.Exists(buriedPng)) File.Delete(buriedPng);
+            if (File.Exists(buriedTif)) File.Delete(buriedTif);
+        }
+
+        string exactRoot = Path.Combine(fixture, "搜索恰好上限");
+        Directory.CreateDirectory(exactRoot);
+        await Task.Run(() =>
+        {
+            for (int i = 0; i < 1000; i++)
+                File.WriteAllText(Path.Combine(exactRoot, $"恰好匹配-{i:D4}.txt"), "");
+        });
+        var exactSearch = await FolderSearchService.SearchAsync(exactRoot, "恰好匹配", CancellationToken.None);
+        Check(exactSearch.Items.Count == 1000 && !exactSearch.Truncated,
+            "Exactly 1000 matches are reported as complete instead of truncated");
+        Check(FolderSearchService.KindFor("文件夹") == FolderSearchKind.FoldersOnly &&
+              FolderSearchService.KindFor("表格") == FolderSearchKind.SpreadsheetsOnly &&
+              FolderSearchService.KindFor("图片") == FolderSearchKind.ImagesOnly &&
+              FolderSearchService.KindFor("文档") == FolderSearchKind.DocumentsOnly &&
+              FolderSearchService.KindFor("全部") == FolderSearchKind.All &&
+              FolderSearchService.KindFor(null) == FolderSearchKind.All,
+            "The type chip is pushed into the scan so the shared row budget is not spent on unrelated kinds");
+
+        string deepRoot = Path.Combine(fixture, "搜索深度");
+        string deepLeaf = deepRoot;
+        for (int i = 0; i < 40; i++) deepLeaf = Path.Combine(deepLeaf, "d");
+        Directory.CreateDirectory(deepLeaf);
+        File.WriteAllText(Path.Combine(deepLeaf, "深层唯一.txt"), "");
+        var deepSearch = await FolderSearchService.SearchAsync(deepRoot, "深层唯一", CancellationToken.None);
+        Check(deepSearch.Items.Count == 1 && FolderSearchService.MaxDepth == 64,
+            "Breadth-first search still reaches a 40-level deep match below the depth ceiling");
+
         window.GoHome();
         window.SearchBox.Text = "";
         int cachedKinds = window.CachedPathKindCount;
@@ -511,6 +562,7 @@ internal static class DemoVerification
         dock.Hide();
 
         IconVerification.Run(window, Check);
+        await ApplicationIconLoaderVerification.Run(Check);
         await EdgeRecoveryVerification.Run(window,Check);
         WindowPinningVerification.Run(window,directory,Check);
         await FeatureVerification.Run(window, directory, Check);
@@ -533,14 +585,14 @@ internal static class DemoVerification
 
     // WScript.Shell saves through the system ANSI code page on some Windows images.
     // Use the Unicode shell interface so Chinese fixtures are also valid on English CI.
-    private static void CreateProbeShortcut(string path, string marker, string workingDirectory)
+    private static void CreateProbeShortcut(string path, string arguments, string workingDirectory)
     {
         object instance = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"))!)!;
         try
         {
             var link = (IShellLinkW)instance;
             link.SetPath(Environment.ProcessPath!);
-            link.SetArguments("--launch-probe \"" + marker + "\"");
+            link.SetArguments(arguments);
             link.SetWorkingDirectory(workingDirectory);
             ((System.Runtime.InteropServices.ComTypes.IPersistFile)instance).Save(path, true);
         }

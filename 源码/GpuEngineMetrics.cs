@@ -6,6 +6,14 @@ using System.Text.RegularExpressions;
 
 namespace FileDockDemo;
 
+internal readonly record struct GpuPciAddress(uint Bus, uint Device, uint Function);
+
+// One DXGI adapter that survived the physical/software filter, together with the
+// identity the GPU Engine counters use and the PCI address used to match a driver
+// reported device to exactly one adapter.
+internal readonly record struct GpuAdapterCandidate(
+    string Description, string Luid, GpuPciAddress Pci, ulong DedicatedVideoMemory);
+
 // Windows GPU Engine counters come from the WDDM scheduler. Sum processes on
 // each physical engine, then take the busiest engine on the selected adapter.
 // Never sum independent engines, average them, or mix adapters.
@@ -13,25 +21,35 @@ internal sealed class GpuEngineMetrics : IDisposable
 {
     internal readonly record struct Reading(string Instance, double Percent, uint Status = 0);
     internal readonly record struct Usage(double? Percent, string Engine);
+    private const int PciAddressBytes = 12;
+    private const int AdapterFailureLimit = 3;
     private static readonly Regex InstancePattern = new(
         @"^pid_\d+_luid_0x([0-9a-f]{8})_0x([0-9a-f]{8})_phys_(\d+)_eng_(\d+)_engtype_(.+?)(?:#\d+)?$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private IntPtr _query, _counter, _buffer;
     private uint _bufferSize;
     private string? _adapter;
+    private string? _adapterName;
     private bool _baseline;
     private long _nextAttempt;
+    private int _failures;
     internal string Status { get; private set; } = "Windows GPU 引擎正在建立采样基线";
     internal string? AdapterKey => _adapter;
 
-    internal Usage Read(string deviceName, bool resetBaseline)
+    // The real DXGI description of the matched adapter. Used when the driver cannot
+    // supply a name, so the panel never shows a bare placeholder.
+    internal string? AdapterName => _adapterName;
+
+    internal Usage Read(string? deviceName, GpuPciAddress? pci, bool resetBaseline)
     {
         if (resetBaseline) _baseline = false;
         if (_query == IntPtr.Zero)
         {
             if (Environment.TickCount64 < _nextAttempt) return new(null, "");
             _nextAttempt = Environment.TickCount64 + 30000;
-            _adapter = FindAdapter(deviceName);
+            var adapter = FindAdapter(deviceName, pci);
+            _adapter = adapter?.Luid;
+            _adapterName = adapter?.Description;
             if (_adapter == null) { Status = "无法唯一匹配这块显卡的 Windows 标识"; return new(null, ""); }
             uint error = PdhOpenQueryW(null, UIntPtr.Zero, out _query);
             if (error == 0) error = PdhAddEnglishCounterW(_query, @"\GPU Engine(*)\Utilization Percentage", UIntPtr.Zero, out _counter);
@@ -55,7 +73,7 @@ internal sealed class GpuEngineMetrics : IDisposable
             if (error == 0)
             {
                 int stride = Marshal.SizeOf<CounterItem>();
-                if (count > _bufferSize / stride) { Status = "Windows GPU 计数器数据无效"; return new(null, ""); }
+                if (count > _bufferSize / stride) { NoteFailure("Windows GPU 计数器数据无效"); return new(null, ""); }
                 var readings = new List<Reading>((int)count);
                 for (int i = 0; i < count; i++)
                 {
@@ -63,21 +81,28 @@ internal sealed class GpuEngineMetrics : IDisposable
                     readings.Add(new(Marshal.PtrToStringUni(item.Name) ?? "", item.Value.Number, item.Value.Status));
                 }
                 var usage = Aggregate(readings, _adapter!);
+                _failures = 0;
                 Status = usage.Percent.HasValue
                     ? "Windows GPU 最繁忙引擎 · " + usage.Engine + "\n按显卡和物理引擎汇总进程；与任务管理器采用相同统计原则"
                     : "Windows 暂未返回这块显卡的有效引擎数据";
                 return usage;
             }
-            if (error != 0x800007D2) { Status = $"Windows GPU 计数器暂不可用 (0x{error:X8})"; _baseline = false; return new(null, ""); }
+            if (error != 0x800007D2) { NoteFailure($"Windows GPU 计数器暂不可用 (0x{error:X8})"); _baseline = false; return new(null, ""); }
             bytes = 0;
             error = PdhGetFormattedCounterArrayW(_counter, format, ref bytes, out _, IntPtr.Zero);
             if (error != 0x800007D2 || bytes == 0 || bytes > 16 * 1024 * 1024)
-            { Status = "Windows GPU 计数器缓冲区暂不可用"; return new(null, ""); }
-            _buffer = Marshal.ReAllocHGlobal(_buffer, (IntPtr)bytes); _bufferSize = bytes;
+            { NoteFailure("Windows GPU 计数器缓冲区暂不可用"); return new(null, ""); }
+            try { _buffer = AllocateOrResizeBuffer(_buffer, bytes); _bufferSize = bytes; }
+            catch (OutOfMemoryException) { NoteFailure("Windows GPU 计数器缓冲区分配失败"); return new(null, ""); }
         }
-        Status = "Windows GPU 计数器实例正在变化";
+        NoteFailure("Windows GPU 计数器实例正在变化");
         return new(null, "");
     }
+
+    internal static IntPtr AllocateOrResizeBuffer(IntPtr current, uint bytes) =>
+        current == IntPtr.Zero
+            ? Marshal.AllocHGlobal((IntPtr)bytes)
+            : Marshal.ReAllocHGlobal(current, (IntPtr)bytes);
 
     internal static Usage Aggregate(IEnumerable<Reading> readings, string adapter)
     {
@@ -104,12 +129,79 @@ internal sealed class GpuEngineMetrics : IDisposable
     private void Fail(uint error)
     {
         Status = $"Windows GPU 引擎暂不可用 (0x{error:X8})";
-        Dispose(); _nextAttempt = Environment.TickCount64 + 30000;
+        Rebuild(30000);
     }
 
-    // Match the driver's exact model name to DXGI, rejecting ambiguous matches
+    // PDH keeps handing back the same invalidated query after a TDR, so a single
+    // error is not enough to rebuild but a run of them is: drop the handle and let
+    // the next sample open a fresh query instead of reporting "unavailable" forever.
+    private void NoteFailure(string status)
+    {
+        Status = status;
+        if (++_failures >= AdapterFailureLimit) Rebuild(5000);
+    }
+
+    private void Rebuild(int delayMilliseconds)
+    {
+        Dispose();
+        _failures = 0;
+        _nextAttempt = Environment.TickCount64 + delayMilliseconds;
+    }
+
+    // Chooses the adapter whose engine counters belong to the GPU the driver reported.
+    // Matching by PCI address disambiguates identical cards that share a model name;
+    // without NVML the placeholder name must never be compared to a real description,
+    // so fall back to the single physical adapter or the one with the most VRAM.
+    internal static GpuAdapterCandidate? ChooseAdapter(
+        IReadOnlyList<GpuAdapterCandidate>? candidates, string? deviceName, GpuPciAddress? pci)
+    {
+        if (candidates == null || candidates.Count == 0) return null;
+        if (pci.HasValue)
+        {
+            GpuAdapterCandidate? byAddress = null;
+            foreach (var candidate in candidates)
+            {
+                if (candidate.Pci != pci.Value) continue;
+                if (byAddress.HasValue) return null; // Two adapters claim one address.
+                byAddress = candidate;
+            }
+            return byAddress;
+        }
+
+        string name = (deviceName ?? "").Trim();
+        if (name.Length > 0 && !string.Equals(name, NvidiaMetrics.PlaceholderName, StringComparison.Ordinal))
+        {
+            GpuAdapterCandidate? byName = null;
+            foreach (var candidate in candidates)
+            {
+                if (!string.Equals(candidate.Description.Trim(), name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (byName.HasValue) return null; // Ambiguous: never guess an index.
+                byName = candidate;
+            }
+            return byName;
+        }
+
+        if (candidates.Count == 1) return candidates[0];
+        GpuAdapterCandidate? best = null;
+        bool tied = false;
+        foreach (var candidate in candidates)
+        {
+            if (!best.HasValue || candidate.DedicatedVideoMemory > best.Value.DedicatedVideoMemory)
+            {
+                best = candidate;
+                tied = false;
+            }
+            else if (candidate.DedicatedVideoMemory == best.Value.DedicatedVideoMemory)
+            {
+                tied = true;
+            }
+        }
+        return tied ? null : best;
+    }
+
+    // Match the driver's reported device to DXGI, rejecting ambiguous matches
     // instead of assuming NVIDIA index 0 means Windows GPU 0.
-    private static string? FindAdapter(string deviceName)
+    private static GpuAdapterCandidate? FindAdapter(string? deviceName, GpuPciAddress? pci)
     {
         IntPtr factory = IntPtr.Zero;
         try
@@ -117,21 +209,23 @@ internal sealed class GpuEngineMetrics : IDisposable
             var iid = new Guid("770AAE78-F26F-4DBA-A829-253C83D1B387");
             if (CreateDXGIFactory1(ref iid, out factory) < 0) return null;
             var enumerate = Method<EnumAdapters>(factory, 12);
-            string? result = null;
+            var candidates = new List<GpuAdapterCandidate>();
             for (uint i = 0; i < 64; i++)
             {
                 if (enumerate(factory, i, out IntPtr adapter) < 0) break;
                 try
                 {
                     if (Method<GetDescription>(adapter, 10)(adapter, out var description) < 0 || (description.Flags & 2) != 0) continue;
-                    if (!string.Equals(description.Description.Trim(), deviceName.Trim(), StringComparison.OrdinalIgnoreCase)
-                        || !HasPhysicalAddress(description)) continue;
-                    if (result != null) return null;
-                    result = string.Format(CultureInfo.InvariantCulture, "luid_0x{0:x8}_0x{1:x8}", description.LuidHigh, description.LuidLow);
+                    if (!TryReadPciAddress(description, out var address)) continue;
+                    candidates.Add(new GpuAdapterCandidate(
+                        description.Description.Trim(),
+                        string.Format(CultureInfo.InvariantCulture, "luid_0x{0:x8}_0x{1:x8}", description.LuidHigh, description.LuidLow),
+                        address,
+                        (ulong)description.DedicatedVideoMemory));
                 }
                 finally { Marshal.Release(adapter); }
             }
-            return result;
+            return ChooseAdapter(candidates, deviceName, pci);
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or COMException) { return null; }
         finally { if (factory != IntPtr.Zero) Marshal.Release(factory); }
@@ -142,18 +236,33 @@ internal sealed class GpuEngineMetrics : IDisposable
     // Remote/indirect display adapters can reuse the physical GPU's model name.
     // They report a sentinel PCI address and must not impersonate that GPU.
     internal static bool IsPhysicalAddress(uint bus, uint device, uint function) => bus <= 255 && device <= 31 && function <= 7;
-    private static bool HasPhysicalAddress(AdapterDescription description)
+
+    private static bool TryReadPciAddress(in AdapterDescription description, out GpuPciAddress address)
     {
+        address = default;
         var open = new OpenAdapter { Low = description.LuidLow, High = description.LuidHigh };
         if (D3DKMTOpenAdapterFromLuid(ref open) < 0) return false;
-        IntPtr data = Marshal.AllocHGlobal(12);
+        IntPtr data = IntPtr.Zero;
         try
         {
-            var query = new QueryAdapter { Handle = open.Handle, Type = 6, Data = data, Size = 12 };
-            return D3DKMTQueryAdapterInfo(ref query) >= 0 && IsPhysicalAddress(
-                unchecked((uint)Marshal.ReadInt32(data)), unchecked((uint)Marshal.ReadInt32(data, 4)), unchecked((uint)Marshal.ReadInt32(data, 8)));
+            // The allocation must sit inside the try: when it failed the adapter handle
+            // opened just above was never closed, leaking one handle per enumeration.
+            data = Marshal.AllocHGlobal(PciAddressBytes);
+            var query = new QueryAdapter { Handle = open.Handle, Type = 6, Data = data, Size = PciAddressBytes };
+            if (D3DKMTQueryAdapterInfo(ref query) < 0) return false;
+            uint bus = unchecked((uint)Marshal.ReadInt32(data));
+            uint device = unchecked((uint)Marshal.ReadInt32(data, 4));
+            uint function = unchecked((uint)Marshal.ReadInt32(data, 8));
+            if (!IsPhysicalAddress(bus, device, function)) return false;
+            address = new GpuPciAddress(bus, device, function);
+            return true;
         }
-        finally { Marshal.FreeHGlobal(data); D3DKMTCloseAdapter(ref open.Handle); }
+        catch (OutOfMemoryException) { return false; }
+        finally
+        {
+            if (data != IntPtr.Zero) Marshal.FreeHGlobal(data);
+            D3DKMTCloseAdapter(ref open.Handle);
+        }
     }
     public void Dispose()
     {

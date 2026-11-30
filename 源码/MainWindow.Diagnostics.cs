@@ -10,8 +10,12 @@ public partial class MainWindow
 {
     private Timer? _diagnosticTimer;
     private string _diagnosticSnapshot = "ui=not-sampled";
+    private string _diagnosticLastStable = "";
+    private long _diagnosticLastWriteTick;
     private int _diagnosticQueued;
     private volatile bool _diagnosticsStopped;
+    // 外部点击会让面板反复收起/展开，每次都写一行完整快照只会淹没真正有用的记录。
+    private const int DiagnosticRepeatWindowMilliseconds = 30_000;
 
     // Only reads state on the UI thread. No file names, paths or search text.
     internal string DiagnosticSnapshot() => FormattableString.Invariant(
@@ -24,9 +28,34 @@ public partial class MainWindow
         {
             string snapshot = DiagnosticSnapshot();
             Volatile.Write(ref _diagnosticSnapshot, snapshot);
+            // uiTick、memoryReads 和 desktopChecks 会随时间和低频检查持续自增，
+            // 比较时必须剔除它们，才能识别出「状态其实没变」的重复事件。
+            string stable = StableSnapshot(snapshot);
+            long now = Environment.TickCount64;
+            if (stable == _diagnosticLastStable && now - _diagnosticLastWriteTick < DiagnosticRepeatWindowMilliseconds) return;
+            _diagnosticLastStable = stable;
+            _diagnosticLastWriteTick = now;
             DiagnosticLog.Write(eventName, snapshot);
         }
         catch (Exception ex) { DiagnosticLog.Error("snapshot-error", ex); }
+    }
+
+    internal static string StableSnapshot(string snapshot)
+    {
+        var parts = snapshot.Split(';');
+        var builder = new System.Text.StringBuilder(snapshot.Length);
+        foreach (string raw in parts)
+        {
+            string part = raw.Trim();
+            if (part.Length == 0 ||
+                part.StartsWith("uiTick=", StringComparison.Ordinal) ||
+                part.StartsWith("memoryReads=", StringComparison.Ordinal) ||
+                part.StartsWith("desktopChecks=", StringComparison.Ordinal))
+                continue;
+            if (builder.Length > 0) builder.Append("; ");
+            builder.Append(part);
+        }
+        return builder.ToString();
     }
 
     private void QueueDiagnosticState()

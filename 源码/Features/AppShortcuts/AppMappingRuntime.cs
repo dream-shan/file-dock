@@ -21,17 +21,30 @@ internal interface IAppMappingDesktop
 // Owned by the same UI thread as the existing low-level keyboard hook.
 internal sealed class AppMappingRuntime : IDisposable
 {
+    // A swallowed alias only stays swallowed while its press is plausibly still
+    // held down. UAC prompts, the lock screen and Windows' own hook timeout can
+    // drop the matching KeyUp, and without an expiry that key would be eaten for
+    // the rest of the session.
+    internal const long ConsumedLifetimeMilliseconds = 5000;
     private static readonly (uint Flag, int Left, int Right)[] Modifiers =
         [(2,0xA2,0xA3), (1,0xA4,0xA5), (4,0xA0,0xA1), (8,0x5B,0x5C)];
     private readonly IAppMappingDesktop desktop;
+    private readonly Func<long> clock;
     private readonly Dictionary<AppChord,Dictionary<string,AppChord>> aliases = [];
     private readonly HashSet<int> candidateKeys = [];
-    // Only physically held aliases whose initial press we consumed.
-    private readonly HashSet<int> consumed = [];
+    // Only physically held aliases whose initial press we consumed -> swallow time.
+    private readonly Dictionary<int,long> consumed = [];
     private bool disposed;
+    private bool sending;
 
     internal AppMappingRuntime() : this(new AppMappingDesktop()) { }
-    internal AppMappingRuntime(IAppMappingDesktop desktop) => this.desktop = desktop;
+    internal AppMappingRuntime(IAppMappingDesktop desktop, Func<long>? clock = null)
+    {
+        this.desktop = desktop;
+        this.clock = clock ?? (() => Environment.TickCount64);
+    }
+
+    internal int ConsumedKeyCount => consumed.Count;
 
     internal void Update(IEnumerable<AppShortcutGroup> groups, IReadOnlyDictionary<string,ShortcutBinding>? globals = null)
     {
@@ -56,16 +69,31 @@ internal sealed class AppMappingRuntime : IDisposable
         (Marshal.ReadInt32(data, 8) & 0x10) != 0 &&
         Marshal.ReadIntPtr(data, 16) == AppMappingDesktop.InputTag;
 
+    // Called from the foreground WinEvent so the low-level keyboard hook normally
+    // answers the executable lookup from cache instead of opening a process handle
+    // while the OS is timing the callback against LowLevelHooksTimeout.
+    internal void PrewarmForeground() => (desktop as AppMappingDesktop)?.Prewarm();
+
     internal bool Handle(int code, IntPtr message, IntPtr data)
     {
-        if (disposed || code != 0 || data == IntPtr.Zero ||
+        // `sending` guards against our own SendInput re-entering this method: the
+        // injected events already carry the tag, but bailing out here keeps the
+        // hook callback bounded even if the tag check ever regresses.
+        if (disposed || sending || code != 0 || data == IntPtr.Zero ||
             (candidateKeys.Count == 0 && consumed.Count == 0)) return false;
         int kind = (int)message;
         if (kind is not (0x100 or 0x101 or 0x104 or 0x105) ||
             (Marshal.ReadInt32(data, 8) & 0x12) != 0) return false;
         int key = Marshal.ReadInt32(data);
         if (kind is 0x101 or 0x105) return consumed.Remove(key);
-        if (consumed.Contains(key)) return true;
+        if (consumed.TryGetValue(key, out long swallowedAt))
+        {
+            if (clock() - swallowedAt < ConsumedLifetimeMilliseconds) return true;
+            // Stale swallow: the matching KeyUp was lost. Pass this press through
+            // instead of eating the key, and let the next press map normally.
+            consumed.Remove(key);
+            return false;
+        }
         if (!candidateKeys.Contains(key) || desktop.Down(key)) return false;
 
         uint modifiers = 0;
@@ -101,13 +129,18 @@ internal sealed class AppMappingRuntime : IDisposable
             batch.Add(transitions[i] with { Up = !transitions[i].Up });
         var strokes = batch.ToArray();
         if (desktop.Foreground() != target) return false;
-        int sent = desktop.Send(strokes);
-        if (sent == 0) return false; // Includes UIPI blocking a more privileged application.
-        bool originalPressed = sent > transitions.Count;
-        if (sent < strokes.Length) RestorePartial(strokes, sent, originalPressed);
-        if (!originalPressed) return false;
-        consumed.Add(key);
-        return true;
+        sending = true;
+        try
+        {
+            int sent = desktop.Send(strokes);
+            if (sent == 0) return false; // Includes UIPI blocking a more privileged application.
+            bool originalPressed = sent > transitions.Count;
+            if (sent < strokes.Length) RestorePartial(strokes, sent, originalPressed);
+            if (!originalPressed) return false;
+            consumed[key] = clock();
+            return true;
+        }
+        finally { sending = false; }
     }
 
     private static void AppendRelease(List<AppMappingStroke> strokes, int key)
@@ -160,6 +193,10 @@ internal sealed class AppMappingRuntime : IDisposable
 internal sealed class AppMappingDesktop : IAppMappingDesktop
 {
     internal static readonly IntPtr InputTag = new(0x46444D50);
+    private AppMappingWindow _cachedWindow;
+    private string? _cachedImagePath;
+    private long _cachedUntil;
+
     public bool Down(int key) => GetAsyncKeyState(key) < 0;
     public AppMappingWindow Foreground()
     {
@@ -167,7 +204,24 @@ internal sealed class AppMappingDesktop : IAppMappingDesktop
         uint thread = PinNative.GetWindowThreadProcessId(handle, out uint process);
         return thread == 0 || process == Environment.ProcessId ? default : new(handle, process, thread);
     }
-    public string? ImagePath(AppMappingWindow target) => AppShortcutTarget.Read(target.Handle)?.Path;
+    public string? ImagePath(AppMappingWindow target)
+    {
+        long now = Environment.TickCount64;
+        if (target == _cachedWindow && now < _cachedUntil) return _cachedImagePath;
+        string? path = AppShortcutTarget.Read(target.Handle)?.Path;
+        _cachedWindow = target;
+        _cachedImagePath = path;
+        _cachedUntil = now + 1500;
+        return path;
+    }
+
+    // Resolves the current foreground window ahead of the next keystroke. Runs from
+    // the foreground WinEvent callback, never from the low-level keyboard hook.
+    internal void Prewarm()
+    {
+        var target = Foreground();
+        if (target.Handle != IntPtr.Zero) ImagePath(target);
+    }
 
     public int Send(AppMappingStroke[] strokes)
     {
@@ -178,10 +232,19 @@ internal sealed class AppMappingDesktop : IAppMappingDesktop
             uint scan = MapVirtualKey((uint)stroke.Key, 4); // MAPVK_VK_TO_VSC_EX
             inputs[i].Type = 1;
             inputs[i].Data.Keyboard = new() { Key = (ushort)stroke.Key, Scan = (ushort)(scan & 0xff),
-                Flags = (stroke.Up ? 2u : 0u) | ((scan >> 8) == 0xE0 ? 1u : 0u), Tag = InputTag };
+                Flags = KeyFlags(stroke.Key, stroke.Up, scan), Tag = InputTag };
         }
         return (int)SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
     }
+
+    // MAPVK_VK_TO_VSC_EX reports a plain scan code for the navigation cluster and the
+    // Windows/right-hand modifier keys. Without KEYEVENTF_EXTENDEDKEY those arrive as the
+    // numeric-keypad twin, which VS Code and Windows Terminal bind differently.
+    internal static bool IsExtendedKey(int key) =>
+        key is >= 0x21 and <= 0x28 or 0x2D or 0x2E or 0x5B or 0x5C or 0xA3 or 0xA5;
+
+    internal static uint KeyFlags(int key, bool up, uint scan) =>
+        (up ? 2u : 0u) | (IsExtendedKey(key) || (scan >> 8) == 0xE0 ? 1u : 0u);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Input { internal uint Type; internal InputUnion Data; }

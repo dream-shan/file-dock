@@ -82,4 +82,9 @@ public partial class MainWindow
         _capturePendingUntil = 0;
         UpdateCaptureVisibility();
     }
+
+    // Verification-only: marks a capture as pending exactly like the keyboard shortcut
+    // does, so the self-test can prove screenshot restore honours that state. The real
+    // entry point is guarded while FileDock's own overlay is active.
+    internal void MarkCapturePendingForVerification() => _capturePendingUntil = Environment.TickCount64 + 1500;
 }

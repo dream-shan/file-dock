@@ -47,5 +47,11 @@ internal static class DiagnosticVerification
         check(snapshot.Contains("dockVisible=") && snapshot.Contains("captureActive=") && snapshot.Contains("uiTick=") &&
             !snapshot.Contains(directory) && !snapshot.Contains("\\"),
             "Window diagnostics contain visibility and responsiveness without browsed paths");
+        string s1 = "uiTick=100; panelVisible=True; memoryReads=10; desktopChecks=5; displayMode=Automatic";
+        string s2 = "uiTick=999; panelVisible=True; memoryReads=42; desktopChecks=19; displayMode=Automatic";
+        string s3 = "uiTick=999; panelVisible=False; memoryReads=42; desktopChecks=19; displayMode=Automatic";
+        check(MainWindow.StableSnapshot(s1) == MainWindow.StableSnapshot(s2) &&
+              MainWindow.StableSnapshot(s1) != MainWindow.StableSnapshot(s3),
+            "Diagnostic deduplication ignores monotonic counters while preserving real state changes");
     }
 }

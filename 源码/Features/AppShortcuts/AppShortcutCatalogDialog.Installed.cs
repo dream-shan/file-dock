@@ -69,10 +69,12 @@ internal sealed partial class AppShortcutCatalogDialog
         }
         foreach (var fixedApp in _getFixed())
         {
-            string key = FileService.NormalizeKey(fixedApp.Path);
+            string? path = fixedApp.IsShellApp ? null : fixedApp.Path;
+            string? id = string.IsNullOrWhiteSpace(fixedApp.AppId) ? null : fixedApp.AppId;
+            string key = path == null ? "id:" + id : FileService.NormalizeKey(path);
             if (byIdentity.TryGetValue(key, out var registered))
-                byIdentity[key] = registered with { PinnedName = fixedApp.DisplayName };
-            else byIdentity[key] = new(fixedApp.DisplayName, fixedApp.Path, PinnedName: fixedApp.DisplayName);
+                byIdentity[key] = registered with { Id = registered.Id ?? id, PinnedName = fixedApp.DisplayName };
+            else byIdentity[key] = new(fixedApp.DisplayName, path, id, PinnedName: fixedApp.DisplayName);
         }
         if (!_allSoftware && _group != null)
         {

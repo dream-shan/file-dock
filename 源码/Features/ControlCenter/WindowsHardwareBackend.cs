@@ -23,6 +23,7 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
 
     private readonly bool _native;
     private readonly IHardwareServiceClient _service;
+    private readonly HardwareWriteFeedback _writeFeedback = new();
     private readonly NvmlPowerProbe _nvml = new();
     private HardwareIdentity? _cachedIdentity;
     private VendorInterfaceProbe? _cachedVendor;
@@ -35,7 +36,11 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
     }
 
     public void Start(Action changed) { }
-    public void Stop() => _nvml.Release();
+    public void Stop()
+    {
+        _writeFeedback.Clear();
+        _nvml.Release();
+    }
 
     public HardwareSnapshot Read()
     {
@@ -49,18 +54,22 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
         }
 
         _cachedIdentity ??= ReadIdentity();
-        _cachedVendor ??= ProbeVendorInterfaces();
+        // A failed WMI probe must not be cached for the process lifetime: the
+        // elevated service can be installed later, and WMI itself can recover
+        // from a transient policy/timeout failure between refreshes.
+        if (_cachedVendor == null || _cachedVendor.ProbeError != null)
+            _cachedVendor = ProbeVendorInterfaces();
         var telemetry = _nvml.Read();
         HardwareControlSnapshot control = _cachedVendor.HasAnyVendorInterface
-            ? _service.Read()
+            ? _writeFeedback.Apply(_service.Read())
             : HardwareControlSnapshot.NotApplicable();
         var capabilities = HardwareCapabilityEvaluator.Evaluate(_cachedIdentity, telemetry, _cachedVendor, control);
         return new HardwareSnapshot(_cachedIdentity, telemetry, _cachedVendor, capabilities, DateTimeOffset.UtcNow, Control: control);
     }
 
-    public void SetThermalMode(int mode) => _service.SetMode(mode);
-    public void SetFeature(uint featureId, int value) => _service.SetFeature(featureId, value);
-    public void ResetDefaults() => _service.ResetDefaults();
+    public void SetThermalMode(int mode) => _writeFeedback.Record(_service.SetMode(mode));
+    public void SetFeature(uint featureId, int value) => _writeFeedback.Record(_service.SetFeature(featureId, value));
+    public void ResetDefaults() => _writeFeedback.Record(_service.ResetDefaults());
 
     public void ApplyFeatureValues(IReadOnlyDictionary<uint, int> featureValues, int targetMode, bool? fanFullSpeed)
     {
@@ -82,16 +91,16 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
         }
 
         if (current.ThermalMode != targetMode)
-            _service.SetMode(targetMode);
+            _writeFeedback.Record(_service.SetMode(targetMode));
 
         if (targetMode == HardwareFeatureCatalog.ModeCustom)
         {
             foreach (var pair in featureValues)
-                _service.SetFeature(pair.Key, pair.Value);
+                _writeFeedback.Record(_service.SetFeature(pair.Key, pair.Value));
         }
 
         if (fanFullSpeed.HasValue && current.SupportsFanFullSpeed)
-            _service.SetFeature(HardwareFeatureCatalog.FeatureFanFullSpeed, fanFullSpeed.Value ? 1 : 0);
+            _writeFeedback.Record(_service.SetFeature(HardwareFeatureCatalog.FeatureFanFullSpeed, fanFullSpeed.Value ? 1 : 0));
     }
 
     private static HardwareIdentity ReadIdentity()
@@ -237,7 +246,9 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
     private sealed class NvmlPowerProbe : IDisposable
     {
         private IntPtr _library, _device;
-        private bool _attempted;
+        private bool _attempted, _unavailable;
+        private long _nextAttempt;
+        private const long RetryDelayMilliseconds = 15_000;
         private string _name = "";
         private NvmlSimple? _shutdown;
         private NvmlUIntOut? _powerUsage;
@@ -253,7 +264,8 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
 
         internal GpuPowerTelemetry? Read()
         {
-            if (!_attempted)
+            if (_unavailable) return null;
+            if (!_attempted && Environment.TickCount64 >= _nextAttempt)
             {
                 _attempted = true;
                 try
@@ -261,9 +273,12 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
                     _library = NativeLibrary.Load(Path.Combine(Environment.SystemDirectory, "nvml.dll"));
                     var init = TryGet<NvmlSimple>("nvmlInit_v2");
                     var getDevice = TryGet<NvmlDevice>("nvmlDeviceGetHandleByIndex_v2");
-                    if (init == null || getDevice == null || init() != 0) { Dispose(); return null; }
+                    // A driver that is momentarily asleep (dGPU in D3cold) or a
+                    // stopped service returns an error code, not a missing DLL, so
+                    // that path must stay retryable instead of disabling the probe.
+                    if (init == null || getDevice == null || init() != 0) { Fail(permanent: false); return null; }
                     _shutdown = TryGet<NvmlSimple>("nvmlShutdown");
-                    if (getDevice(0, out _device) != 0 || _device == IntPtr.Zero) { Dispose(); return null; }
+                    if (getDevice(0, out _device) != 0 || _device == IntPtr.Zero) { Fail(permanent: false); return null; }
 
                     var getName = TryGet<NvmlName>("nvmlDeviceGetName");
                     if (getName != null)
@@ -282,9 +297,16 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
                     _fanSpeed = TryGet<NvmlUIntOut>("nvmlDeviceGetFanSpeed");
                     _pstate = TryGet<NvmlUIntOut>("nvmlDeviceGetPerformanceState");
                 }
-                catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+                catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
                 {
-                    Dispose();
+                    // No NVML on this machine, or a wrong-bitness copy: nothing
+                    // will change until the app restarts.
+                    Fail(permanent: true);
+                }
+                catch (Exception ex) when (ex is EntryPointNotFoundException)
+                {
+                    // An export can appear after a driver update, so keep retrying.
+                    Fail(permanent: false);
                 }
             }
             if (_device == IntPtr.Zero) return null;
@@ -301,10 +323,10 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
             }
 
             int? temp = _temperature != null && _temperature(_device, 0, out uint deg) == 0 && deg <= 130 ? (int)deg : null;
-            int? grClock = _clockInfo != null && _clockInfo(_device, 0, out uint gr) == 0 ? (int)gr : null;
-            int? maxGrClock = _maxClockInfo != null && _maxClockInfo(_device, 0, out uint mgr) == 0 ? (int)mgr : null;
-            int? memClock = _clockInfo != null && _clockInfo(_device, 2, out uint mem) == 0 ? (int)mem : null;
-            int? maxMemClock = _maxClockInfo != null && _maxClockInfo(_device, 2, out uint mmem) == 0 ? (int)mmem : null;
+            int? grClock = _clockInfo != null && _clockInfo(_device, 0, out uint gr) == 0 ? Clock(gr) : null;
+            int? maxGrClock = _maxClockInfo != null && _maxClockInfo(_device, 0, out uint mgr) == 0 ? Clock(mgr) : null;
+            int? memClock = _clockInfo != null && _clockInfo(_device, 2, out uint mem) == 0 ? Clock(mem) : null;
+            int? maxMemClock = _maxClockInfo != null && _maxClockInfo(_device, 2, out uint mmem) == 0 ? Clock(mmem) : null;
             int? fan = _fanSpeed != null && _fanSpeed(_device, out uint f) == 0 && f <= 100 ? (int)f : null;
             int? pstate = _pstate != null && _pstate(_device, out uint p) == 0 && p <= 15 ? (int)p : null;
 
@@ -330,21 +352,40 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
                 ? Marshal.GetDelegateForFunctionPointer<T>(address)
                 : null;
 
+        // Clocks are reported in MHz; anything above 10 GHz is a malformed value
+        // (or an unsigned wrap) and would render as a nonsense or negative number.
+        private static int? Clock(uint mhz) => mhz is > 0 and <= 10_000 ? (int)mhz : null;
+
         internal void Release()
         {
-            _shutdown?.Invoke();
-            _shutdown = null;
-            _device = IntPtr.Zero;
-            if (_library != IntPtr.Zero)
+            try { _shutdown?.Invoke(); }
+            catch { }
+            finally
             {
-                NativeLibrary.Free(_library);
-                _library = IntPtr.Zero;
+                _shutdown = null;
+                _device = IntPtr.Zero;
+                _name = "";
+                if (_library != IntPtr.Zero)
+                {
+                    NativeLibrary.Free(_library);
+                    _library = IntPtr.Zero;
+                }
+                _attempted = false;
+                _nextAttempt = 0;
+                _powerUsage = _defaultLimit = _enforcedLimit = _managementLimit = _fanSpeed = _pstate = null;
+                _constraints = null;
+                _temperature = null;
+                _clockInfo = _maxClockInfo = null;
             }
-            _attempted = false;
-            _powerUsage = _defaultLimit = _enforcedLimit = _managementLimit = _fanSpeed = _pstate = null;
-            _constraints = null;
-            _temperature = null;
-            _clockInfo = _maxClockInfo = null;
+        }
+
+        // Release() clears the retry gate so an explicit Stop/Start pair retries
+        // immediately; an automatic failure has to schedule its own backoff.
+        private void Fail(bool permanent)
+        {
+            Release();
+            if (permanent) _unavailable = true;
+            else _nextAttempt = Environment.TickCount64 + RetryDelayMilliseconds;
         }
 
         public void Dispose() => Release();

@@ -15,6 +15,10 @@ internal interface ITemperatureHardware
 internal sealed class CpuTemperatureSampler : IDisposable
 {
     private static readonly int[] RetryMilliseconds = { 2000, 5000, 15000, 30000 };
+    // A handle that survives sleep/wake can keep answering successfully while
+    // returning NaN. Treating that as "no sensor" left the service reporting an
+    // unavailable temperature until it was restarted.
+    private const int InvalidReadLimit = 3;
     private readonly Func<ITemperatureHardware> _create;
     private readonly Action<string, Exception> _report;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -22,6 +26,7 @@ internal sealed class CpuTemperatureSampler : IDisposable
     private ITemperatureHardware? _hardware;
     private long _nextAttempt;
     private int _failures;
+    private int _invalidReads;
     private bool _disposed;
 
     internal CpuTemperatureSampler(Func<ITemperatureHardware> create,
@@ -51,9 +56,29 @@ internal sealed class CpuTemperatureSampler : IDisposable
             }
             stage = "update";
             double value = _hardware.Read();
-            Temperature = value > 0 && value <= 130 ? value : double.NaN;
-            _failures = 0;
-            _nextAttempt = _milliseconds() + 1000;
+            bool valid = value > 0 && value <= 130;
+            Temperature = valid ? value : double.NaN;
+            if (valid)
+            {
+                _failures = 0;
+                _invalidReads = 0;
+                _nextAttempt = _milliseconds() + 1000;
+            }
+            else
+            {
+                // 只有持续返回 NaN（睡眠唤醒后句柄失效的典型表现）才累计重建；
+                // 越界读数属于另一类异常，出现时重置计数，避免把偶发异常当成句柄失效。
+                _invalidReads = double.IsNaN(value) ? _invalidReads + 1 : 0;
+                if (_invalidReads >= InvalidReadLimit)
+                {
+                    _invalidReads = 0;
+                    RebuildHardware();
+                    _failures = Math.Min(_failures + 1, RetryMilliseconds.Length);
+                    _nextAttempt = _milliseconds() + RetryMilliseconds[_failures - 1];
+                    Report("update", new InvalidOperationException("连续多次未读到有效温度，已重建温度硬件对象。"));
+                }
+                else _nextAttempt = _milliseconds() + 1000;
+            }
         }
         catch (Exception error)
         {
@@ -61,6 +86,7 @@ internal sealed class CpuTemperatureSampler : IDisposable
             Report(stage, error);
             Close(candidate);
             ResetHardware();
+            _invalidReads = 0;
             _failures = Math.Min(_failures + 1, RetryMilliseconds.Length);
             _nextAttempt = _milliseconds() + RetryMilliseconds[_failures - 1];
         }
@@ -72,6 +98,26 @@ internal sealed class CpuTemperatureSampler : IDisposable
         var previous = _hardware;
         _hardware = null;
         Close(previous);
+    }
+
+    // 立即换一个新句柄（不再读取），下一次采样直接复用它；失败时按普通初始化失败处理。
+    private void RebuildHardware()
+    {
+        ResetHardware();
+        ITemperatureHardware? fresh = null;
+        try
+        {
+            fresh = _create();
+            fresh.Open();
+            _hardware = fresh;
+            fresh = null;
+        }
+        catch (Exception error)
+        {
+            Report("initialize", error);
+            Close(fresh);
+            ResetHardware();
+        }
     }
 
     private void Close(ITemperatureHardware? hardware)

@@ -51,8 +51,16 @@ public sealed partial class PlannerView : UserControl
     {
         _controller=controller;_host=host;_countdownStore=store;Content=_root;Dispatcher.BeginInvoke(Render);
     }
-    internal void Detach(){++_renderGeneration;if(_addMenu!=null)_addMenu.IsOpen=false;CloseEditor();_controller=null;_host=null;_root.Children.Clear();}
+    internal void Detach()
+    {
+        ++_renderGeneration;
+        if(_addMenu!=null)_addMenu.IsOpen=false;
+        CloseEditor();
+        CloseCountdownEditor();
+        _controller=null;_host=null;_root.Children.Clear();
+    }
     private void CloseEditor(){var editor=_editor;_editor=null;if(editor!=null)_host?.CloseDialog(editor);}
+    private void CloseCountdownEditor(){var editor=_countdownEditor;_countdownEditor=null;if(editor!=null)_host?.CloseDialog(editor);}
     private static TextBlock Label(string text,bool muted=false)
     {
         var t=new TextBlock{Text=text,FontSize=13,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,2,0,2)};
@@ -69,14 +77,14 @@ public sealed partial class PlannerView : UserControl
         int index=_listSurface==null ? -1:_root.Children.IndexOf(_listSurface);
         if(index>=0)_root.Children.Insert(index,plate);else _root.Children.Add(plate);
     }
-    private void RenderPageHeading()
+    private void RenderPageHeading(DateTime today)
     {
         var heading=new Grid{Margin=new Thickness(0,0,0,12)};
         heading.ColumnDefinitions.Add(new ColumnDefinition());
         heading.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
         var text=new StackPanel();
         var title=Label("安排");title.FontSize=18;title.FontWeight=FontWeights.SemiBold;text.Children.Add(title);
-        var date=Label(PlanRules.Today.ToString("M月d日 ddd",CultureInfo.GetCultureInfo("zh-CN")),true);date.FontSize=11;text.Children.Add(date);
+        var date=Label(today.ToString("M月d日 ddd",CultureInfo.GetCultureInfo("zh-CN")),true);date.FontSize=11;text.Children.Add(date);
         heading.Children.Add(text);
         var add=Button("＋ 添加",()=>{if(_addMenu!=null)_addMenu.IsOpen=true;});
         add.VerticalAlignment=VerticalAlignment.Top;add.SetResourceReference(ForegroundProperty,"Accent");
@@ -92,33 +100,35 @@ public sealed partial class PlannerView : UserControl
     private async Task RenderAsync(int generation)
     {
         if(_controller==null)return;
-        bool reconciled=await _controller.ReconcileAsync(PlanRules.Today);
+        // 单次渲染只取一次「今天」快照，避免跨零点时调和、标题、列表分属不同日期。
+        DateTime today=PlanRules.Today;
+        bool reconciled=await _controller.ReconcileAsync(today);
         if(_controller==null||generation!=_renderGeneration)return;
         double offset=_scroll?.VerticalOffset??0;bool reveal=_revealId!=null;_root.Children.Clear();_listSurface=null;
-        RenderPageHeading();
-        RenderCountdowns();
+        RenderPageHeading(today);
+        RenderCountdowns(today);
         var heading=new DockPanel{Margin=new Thickness(0,0,0,7)};
-        RenderedDay=PlanRules.Today;if(!reconciled)Header(Label("清理保存失败，原有计划已保留。",true));
+        RenderedDay=today;if(!reconciled)Header(Label("清理保存失败，原有计划已保留。",true));
         var manage=Button(_manage ? "返回今天":"全部待办",()=>{_manage=!_manage;Render();});manage.FontSize=11;AutomationProperties.SetAutomationId(manage,"PlanManage");DockPanel.SetDock(manage,Dock.Right);heading.Children.Add(manage);
         var title=Label(_manage ? "全部待办":"今日清单");title.FontSize=14;title.FontWeight=FontWeights.SemiBold;heading.Children.Add(title);Header(heading);
         var list=new StackPanel();
 
-        var items=_controller.Items(_manage,PlanRules.Today);
-        foreach(var p in items)Row(list,p);if(items.Count==0)list.Children.Add(Label(_manage ? "暂无计划":"今天暂无待办",true));
+        var items=_controller.Items(_manage,today);
+        foreach(var p in items)Row(list,p,today);if(items.Count==0)list.Children.Add(Label(_manage ? "暂无计划":"今天暂无待办",true));
         _scroll=new ScrollViewer{Content=list,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};AutomationProperties.SetAutomationId(_scroll,"PlannerScroll");
         _listSurface=new Border{Child=_scroll,CornerRadius=new CornerRadius(14),BorderThickness=new Thickness(1),VerticalAlignment=VerticalAlignment.Top};_listSurface.SetResourceReference(Border.BackgroundProperty,"PaneCard");_listSurface.SetResourceReference(Border.BorderBrushProperty,"PaneOutline");_root.Children.Add(_listSurface);
         var scroll=_scroll;if(!reveal)_ = Dispatcher.BeginInvoke(()=>{if(ReferenceEquals(_scroll,scroll))scroll.ScrollToVerticalOffset(offset);});
     }
-    private void Row(Panel list,PlanItem p)
+    private void Row(Panel list,PlanItem p,DateTime today)
     {
         var row=new DockPanel{MinHeight=52};
-        bool done=PlanRules.DoneToday(p,PlanRules.Today);
-        var check=new CheckBox{IsChecked=done,Template=CircleTemplate,IsEnabled=PlanRules.Appears(p,PlanRules.Today),VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(12,12,3,0),ToolTip="标记完成"};
+        bool done=PlanRules.DoneToday(p,today);
+        var check=new CheckBox{IsChecked=done,Template=CircleTemplate,IsEnabled=PlanRules.Appears(p,today),VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(12,12,3,0),ToolTip="标记完成"};
         AutomationProperties.SetName(check,"完成："+p.Title);
-        check.Click+=(_,_)=>ToggleDone(p,check.IsChecked==true);DockPanel.SetDock(check,Dock.Left);row.Children.Add(check);
+        check.Click+=(_,_)=>ToggleDone(p,check.IsChecked==true,today);DockPanel.SetDock(check,Dock.Left);row.Children.Add(check);
         var content=new StackPanel();var title=Label(p.Title);title.FontSize=14;if(done){title.TextDecorations=TextDecorations.Strikethrough;title.SetResourceReference(TextBlock.ForegroundProperty,"Muted");}content.Children.Add(title);
         var meta=new List<string>();
-        meta.Add(PlanRules.ScheduleLabel(p));if(p.Migrated)meta.Add("旧计划 · 请确认日期");if(_manage && !PlanRules.Appears(p,PlanRules.Today))meta.Add("今天不出现");var subtitle=Label(string.Join(" · ",meta),true);subtitle.FontSize=11;content.Children.Add(subtitle);if(done)row.Opacity=.6;
+        meta.Add(PlanRules.ScheduleLabel(p));if(p.Migrated)meta.Add("旧计划 · 请确认日期");if(_manage && !PlanRules.Appears(p,today))meta.Add("今天不出现");var subtitle=Label(string.Join(" · ",meta),true);subtitle.FontSize=11;content.Children.Add(subtitle);if(done)row.Opacity=.6;
         var edit=Button("",()=>Edit(p));edit.Content=content;AutomationProperties.SetName(edit,"详情："+p.Title);edit.HorizontalContentAlignment=HorizontalAlignment.Stretch;row.Children.Add(edit);
         if(_revealId==p.Id){_revealId=null;edit.SetResourceReference(BackgroundProperty,"Hover");Dispatcher.BeginInvoke(()=>{edit.BringIntoView();if(!SystemParameters.ClientAreaAnimation){edit.ClearValue(BackgroundProperty);return;}var animation=new System.Windows.Media.Animation.DoubleAnimation(.55,1,TimeSpan.FromMilliseconds(180));animation.Completed+=(_,_)=>edit.ClearValue(BackgroundProperty);edit.BeginAnimation(OpacityProperty,animation);});}
         var separator=new Border{Child=row,BorderThickness=new Thickness(0,0,0,1)};separator.SetResourceReference(Border.BorderBrushProperty,"PaneOutline");list.Children.Add(separator);
@@ -134,7 +144,7 @@ public sealed partial class PlannerView : UserControl
     }
     internal void FocusAdd(){foreach(var child in Visuals(this))if(child is Button b && AutomationProperties.GetAutomationId(b)=="PlannerAdd"){b.Focus();break;}}
     private static IEnumerable<DependencyObject> Visuals(DependencyObject p){yield return p;for(int i=0;i<VisualTreeHelper.GetChildrenCount(p);i++)foreach(var c in Visuals(VisualTreeHelper.GetChild(p,i)))yield return c;}
-    private void ToggleDone(PlanItem p,bool done)=>RunOperation(async()=>{if(_controller==null)return;bool saved=await _controller.SetDoneAsync(p.Id,done);Render();await _renderTask;if(!saved)Header(Button("保存失败 · 重试",()=>ToggleDone(p,done)));});
+    private void ToggleDone(PlanItem p,bool done,DateTime day)=>RunOperation(async()=>{if(_controller==null)return;bool saved=await _controller.SetDoneAsync(p.Id,done,day);Render();await _renderTask;if(!saved)Header(Button("保存失败 · 重试",()=>ToggleDone(p,done,day)));});
     private void RunOperation(Func<Task> operation){if(!_operationTask.IsCompleted)return;_operationTask=RunOperationAsync(operation);}
     private async Task RunOperationAsync(Func<Task> operation){IsEnabled=false;try{await operation();}finally{IsEnabled=true;}}
     private void DeletePlan(PlanItem p)=>RunOperation(async()=>

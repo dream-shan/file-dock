@@ -8,13 +8,15 @@ internal sealed class PlannerModule : IModuleLifecycle
 {
     private readonly PlannerView _view;
     private readonly DispatcherTimer _dayTimer;
+    private readonly PlannerController _controller;
     private bool _disposed;
     internal bool IsMonitoring=>_dayTimer.IsEnabled;
     internal PlannerModule(PlannerView view,IPlannerStore store,IModuleHost host)
     {
         _view=view;_dayTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(30)};
         _dayTimer.Tick+=CheckDay;_view.IsVisibleChanged+=VisibilityChanged;
-        _view.Initialize(new PlannerController(store),host,store);
+        _controller=new PlannerController(store);
+        _view.Initialize(_controller,host,store);
         if(_view.IsVisible)OnShown();
     }
     private void VisibilityChanged(object sender,DependencyPropertyChangedEventArgs e){if(_view.IsVisible)OnShown();else OnHidden();}
@@ -24,6 +26,6 @@ internal sealed class PlannerModule : IModuleLifecycle
     public void Dispose()
     {
         if(_disposed)return;_disposed=true;_dayTimer.Stop();_dayTimer.Tick-=CheckDay;
-        _view.IsVisibleChanged-=VisibilityChanged;_view.Detach();
+        _view.IsVisibleChanged-=VisibilityChanged;_view.Detach();_controller.Dispose();
     }
 }

@@ -99,7 +99,9 @@ public sealed class VirtualizingPinPanel : VirtualizingPanel, IScrollInfo
         while (child != null && VisualTreeHelper.GetParent(child) != this)
             child = VisualTreeHelper.GetParent(child);
         if (child == null) return Rect.Empty;
+        // 面板可能已从 ItemsControl 上摘下（页面切换/虚拟化回收），此时没有容器生成器可问。
         var owner = ItemsControl.GetItemsOwner(this);
+        if (owner == null) return rectangle;
         int index = owner.ItemContainerGenerator.IndexFromContainer(child);
         if (index >= 0) BringIndexIntoView(index);
         return rectangle;

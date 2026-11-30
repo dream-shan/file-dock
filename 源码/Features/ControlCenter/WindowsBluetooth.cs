@@ -33,8 +33,15 @@ internal static class WindowsBluetooth
         foreach(var device in devices)
         {
             token.ThrowIfCancellationRequested();
-            var radio=await Radio.FromIdAsync(device.Id).AsTask(token);
-            if(radio?.Kind==RadioKind.Bluetooth)radios.Add(new(device.Id,radio));
+            BluetoothRadio? radio=null;
+            try
+            {
+                var item=await Radio.FromIdAsync(device.Id).AsTask(token);
+                if(item?.Kind==RadioKind.Bluetooth)radio=new(device.Id,item);
+            }
+            catch(OperationCanceledException) when(token.IsCancellationRequested){throw;}
+            catch(Exception){/* One unreadable or vanished radio must not hide the others. */}
+            if(radio!=null)radios.Add(radio);
         }
         return radios;
     }

@@ -110,6 +110,7 @@ public partial class MainWindow
     }
     private void RememberMemoryForeground()
     {
+        // 固定置顶时前台窗口常常就是文件坞自身，此时保留上一个真实应用作为保护对象。
         uint foreground=MemoryTools.ForegroundPid();
         if (foreground!=0 && foreground!=(uint)Environment.ProcessId) _memoryProtectedPid=foreground;
     }

@@ -65,7 +65,7 @@ internal static class ThemePalette
         }
         if (!_installed)
         {
-            Application.Current.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("ThemeResources.xaml", UriKind.Relative) });
+            Application.Current.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/FileDock;component/ThemeResources.xaml", UriKind.Absolute) });
             _installed = true;
         }
     }

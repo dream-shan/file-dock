@@ -2,7 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -13,7 +15,27 @@ namespace FileDockDemo.Features.ControlCenter;
 
 internal sealed class HardwareView : IDisposable
 {
-    private const string InstallServiceCommand = @".\TemperatureService\Install.ps1 -SourceDirectory .\TemperatureService";
+    private const string FallbackInstallServiceCommand = @".\TemperatureService\Install.ps1 -SourceDirectory .\TemperatureService";
+
+    private static string BuildInstallServiceCommand()
+    {
+        try
+        {
+            string baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string serviceDir = Path.Combine(baseDir, "TemperatureService");
+            string scriptPath = Path.Combine(serviceDir, "Install.ps1");
+            if (!File.Exists(scriptPath)) return FallbackInstallServiceCommand;
+            static string QuotePs(string value) => "'" + value.Replace("'", "''") + "'";
+            string? exe = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exe) && File.Exists(exe) &&
+                string.Equals(Path.GetFileName(exe), "FileDock.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"& {QuotePs(scriptPath)} -SourceDirectory {QuotePs(serviceDir)} -ClientExecutable {QuotePs(exe)}";
+            }
+            return $"& {QuotePs(scriptPath)} -SourceDirectory {QuotePs(serviceDir)}";
+        }
+        catch { return FallbackInstallServiceCommand; }
+    }
 
     private readonly HardwareController _controller;
     private readonly Func<IReadOnlyList<HardwarePerformancePreset>> _getPresets;
@@ -38,6 +60,13 @@ internal sealed class HardwareView : IDisposable
     private readonly Dictionary<int, Button> _homeModes = new();
     private readonly Dictionary<int, Button> _detailModes = new();
     private readonly Dictionary<uint, (Slider Slider, TextBlock ValueText, HardwareControlFeature Feature)> _featureSliders = new();
+    private readonly HashSet<uint> _dirtyFeatures = new();
+    // Preset saves and deletes run on the UI thread; a simple busy flag serialises
+    // them without needing a SemaphoreSlim that could throw ObjectDisposedException on close.
+    private bool _presetBusy;
+    // Set when a custom-parameter write is in flight, so the dirty marks are only
+    // cleared once the service confirms the write (not by an earlier queued refresh).
+    private Dictionary<uint, int>? _pendingAppliedValues;
     private readonly TextBox _presetNameBox = new() { MinHeight = 30, MaxLength = 60, Padding = new Thickness(6, 3, 6, 3), Margin = new Thickness(0, 0, 6, 0) };
     private readonly StackPanel _presetListPanel = new();
     private Button? _fullSpeedButton;
@@ -51,6 +80,8 @@ internal sealed class HardwareView : IDisposable
     internal FrameworkElement Home => _homeCard;
     internal FrameworkElement Details => _details;
     internal event Action? DetailsRequested;
+    internal string ActionFeedbackText => _actionFeedback.Text;
+    internal bool ActionFeedbackVisible => _actionFeedback.Visibility == Visibility.Visible;
 
     internal HardwareView(
         HardwareController controller,
@@ -153,6 +184,7 @@ internal sealed class HardwareView : IDisposable
             string label = HardwareFeatureCatalog.ModeLabel(mode);
             int targetMode = mode;
             var button = Ui.Button(label, () => {
+                _dirtyFeatures.Clear();
                 SetFeedback($"正在切换到{label}模式…");
                 _controller.SetThermalMode(targetMode);
             });
@@ -242,6 +274,20 @@ internal sealed class HardwareView : IDisposable
         var control = snapshot.Control;
         bool ready = control?.Ready == true;
 
+        if (_pendingAppliedValues != null)
+        {
+            if (!string.IsNullOrWhiteSpace(snapshot.Error))
+            {
+                // Keep dirty marks so a retry still targets the user's new values.
+                _pendingAppliedValues = null;
+            }
+            else if (ready && (!string.IsNullOrWhiteSpace(control?.Message) || AppliedValuesMatch(control!, _pendingAppliedValues)))
+            {
+                _pendingAppliedValues = null;
+                _dirtyFeatures.Clear();
+            }
+        }
+
         _homeModeStrip.Visibility = ready && control!.ThermalMode != null ? Visibility.Visible : Visibility.Collapsed;
         if (ready) UpdateModeButtons(_homeModes, control!);
 
@@ -262,6 +308,10 @@ internal sealed class HardwareView : IDisposable
         if (!string.IsNullOrWhiteSpace(control?.Message) && string.IsNullOrWhiteSpace(snapshot.Error))
             SetFeedback(control.Message!);
         else if (!string.IsNullOrWhiteSpace(snapshot.Error))
+            SetFeedback("");
+        else if (_actionFeedback.Text.StartsWith("正在", StringComparison.Ordinal))
+            // A finished write whose service reply carried no text must not leave the
+            // panel stuck on "正在切换…" until the user clicks again.
             SetFeedback("");
 
         RenderControlSection(snapshot);
@@ -308,6 +358,7 @@ internal sealed class HardwareView : IDisposable
                 row.Children.Add(_fullSpeedButton);
 
                 var resetBtn = Ui.Button("恢复 BIOS 默认", () => {
+                    _dirtyFeatures.Clear();
                     SetFeedback("正在恢复 BIOS 默认参数并切回均衡模式…");
                     _controller.ResetDefaults();
                 });
@@ -335,18 +386,25 @@ internal sealed class HardwareView : IDisposable
             return;
         }
 
-        // Vendor interface exists, but local elevated service is missing or outdated.
+        // Vendor interface exists, but either the model is read-only or the local elevated service needs updating.
         _detailModes.Clear();
         _fanRpmText = null;
         _fullSpeedButton = null;
         _controlBody.Children.Clear();
+        if (control?.Status == HardwareServiceStatus.ConnectedUnsupported)
+        {
+            _controlBody.Children.Add(Ui.Text(
+                control.Message ?? "当前机型暂不支持通过提权服务写入，保持只读监测。", 11.5));
+            return;
+        }
+        string installCommand = BuildInstallServiceCommand();
         _controlBody.Children.Add(Ui.Text(
-            control?.Message ?? "本机提权服务未安装或尚未更新到 6.2。主程序保持普通权限，请以管理员身份运行安装脚本更新服务：", 11.5));
-        var cmdText = Ui.Text(InstallServiceCommand, 11);
+            control?.Message ?? "本机提权服务未安装、尚未更新或主程序未绑定授权。主程序保持普通权限，请以管理员身份运行安装脚本更新并绑定当前文件坞：", 11.5));
+        var cmdText = Ui.Text(installCommand, 11);
         cmdText.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
         _controlBody.Children.Add(cmdText);
         var copyBtn = Ui.Button("复制管理员更新命令", () => {
-            try { Clipboard.SetText(InstallServiceCommand); SetFeedback("已复制服务更新命令。请在管理员 PowerShell 中运行后点击刷新。"); }
+            try { Clipboard.SetText(installCommand); SetFeedback("已复制服务更新与绑定命令。请在管理员 PowerShell 中直接粘贴运行后点击刷新。"); }
             catch (Exception ex) { SetFeedback("复制失败：" + ex.Message); }
         });
         copyBtn.Padding = new Thickness(10, 4, 10, 4);
@@ -428,6 +486,7 @@ internal sealed class HardwareView : IDisposable
                 var captured = feature;
                 slider.ValueChanged += (_, _) => {
                     if (_binding) return;
+                    _dirtyFeatures.Add(captured.Id);
                     valueText.Text = $"{(int)Math.Round(slider.Value)} {captured.Unit}";
                 };
                 row.Children.Add(slider);
@@ -459,9 +518,10 @@ internal sealed class HardwareView : IDisposable
             foreach (var feature in control.Features)
             {
                 if (!_featureSliders.TryGetValue(feature.Id, out var slot)) continue;
+                slot.Slider.IsEnabled = editable;
+                if (editable && _dirtyFeatures.Contains(feature.Id)) continue;
                 int displayValue = Math.Clamp(feature.CurrentValue ?? feature.DefaultValue, feature.Min, feature.Max);
                 slot.Slider.Value = displayValue;
-                slot.Slider.IsEnabled = editable;
                 slot.ValueText.Text = $"{displayValue} {feature.Unit}";
             }
         }
@@ -472,16 +532,41 @@ internal sealed class HardwareView : IDisposable
     {
         var control = _controller.Current.Control;
         if (control?.Ready != true) return;
+        // Submit only what the user moved. Rewriting untouched limits would
+        // clobber values changed elsewhere (another window, BIOS, a preset).
         var values = new Dictionary<uint, int>();
         foreach (var pair in _featureSliders)
         {
-            int raw = (int)Math.Round(pair.Value.Slider.Value);
-            var f = pair.Value.Feature;
-            int snapped = f.Min + ((Math.Clamp(raw, f.Min, f.Max) - f.Min) / f.Step) * f.Step;
-            values[pair.Key] = snapped;
+            if (!_dirtyFeatures.Contains(pair.Key)) continue;
+            values[pair.Key] = SnapToStep(pair.Value.Feature, pair.Value.Slider.Value);
         }
+        if (values.Count == 0)
+        {
+            SetFeedback("没有需要写入的参数改动。");
+            return;
+        }
+        _pendingAppliedValues = values;
         SetFeedback("正在按 BIOS 安全范围写入自定义参数…");
-        _controller.ApplyFeatureValues(values, HardwareFeatureCatalog.ModeCustom, control.FanFullSpeed);
+        // FanFullSpeed stays null on purpose: applying custom limits must not
+        // overwrite a full-speed fan setting the user did not touch here.
+        _controller.ApplyFeatureValues(values, HardwareFeatureCatalog.ModeCustom, null);
+    }
+
+    private static bool AppliedValuesMatch(HardwareControlSnapshot control, Dictionary<uint, int> expected)
+    {
+        if (expected.Count == 0) return true;
+        var byId = control.Features.ToDictionary(f => f.Id, f => f.CurrentValue);
+        foreach (var pair in expected)
+            if (!byId.TryGetValue(pair.Key, out int? current) || current != pair.Value) return false;
+        return true;
+    }
+
+    internal static int SnapToStep(HardwareControlFeature feature, double value)
+    {
+        int clamped = Math.Clamp((int)Math.Round(value), feature.Min, feature.Max);
+        if (feature.Step <= 0) return clamped;
+        int snapped = feature.Min + ((clamped - feature.Min) / feature.Step) * feature.Step;
+        return Math.Clamp(snapped, feature.Min, feature.Max);
     }
 
     private void RenderPresetsSection(HardwareControlSnapshot? control)
@@ -516,7 +601,7 @@ internal sealed class HardwareView : IDisposable
             DockPanel.SetDock(del, Dock.Right);
             row.Children.Add(del);
 
-            var apply = Ui.Button("应用", () => ApplyPreset(captured));
+            var apply = Ui.Button("应用", () => { _dirtyFeatures.Clear(); ApplyPreset(captured); });
             apply.Padding = new Thickness(8, 3, 8, 3);
             apply.Margin = new Thickness(6, 0, 0, 0);
             AutomationProperties.SetName(apply, $"应用方案：{captured.Name}");
@@ -546,44 +631,76 @@ internal sealed class HardwareView : IDisposable
             SetFeedback("请先输入性能方案名称。");
             return;
         }
-
-        var values = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        if (control.ThermalMode == HardwareFeatureCatalog.ModeCustom)
+        if (_presetBusy)
         {
-            foreach (var pair in _featureSliders)
-                values[pair.Value.Feature.HexId] = (int)Math.Round(pair.Value.Slider.Value);
+            SetFeedback("正在保存或删除上一个方案，请稍候…");
+            return;
         }
-
-        var next = _getPresets().Select(p => p.Copy()).ToList();
-        next.RemoveAll(p => string.Equals(p.VendorFamily, control.VendorFamily, StringComparison.OrdinalIgnoreCase) &&
-                            string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
-        next.Add(new HardwarePerformancePreset
+        _presetBusy = true;
+        try
         {
-            Name = name,
-            VendorFamily = control.VendorFamily,
-            ThermalMode = control.ThermalMode.Value,
-            FanFullSpeed = control.SupportsFanFullSpeed ? control.FanFullSpeed : null,
-            FeatureValues = values
-        });
+            var values = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (control.ThermalMode == HardwareFeatureCatalog.ModeCustom)
+            {
+                // Store the value the BIOS will accept, so re-applying a preset
+                // never fails the step-alignment check in the service.
+                var limits = control.Features.ToDictionary(f => f.Id, f => f);
+                foreach (var pair in _featureSliders)
+                {
+                    if (!limits.TryGetValue(pair.Key, out var limit)) continue;
+                    values[pair.Value.Feature.HexId] = SnapToStep(limit, pair.Value.Slider.Value);
+                }
+            }
 
-        bool saved = await _savePresets(next);
-        if (_disposed) return;
-        if (saved)
-        {
-            _presetNameBox.Clear();
-            SetFeedback($"方案「{name}」已保存。");
-            RenderPresetsSection(_controller.Current.Control);
+            var next = _getPresets().Select(p => p.Copy()).ToList();
+            next.RemoveAll(p => string.Equals(p.VendorFamily, control.VendorFamily, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (next.Count >= HardwarePerformancePreset.MaxCount)
+            {
+                // The store rejects a 33rd preset while validating the whole list,
+                // which used to surface as a generic "check write permission" error.
+                SetFeedback($"方案数量已达上限 {HardwarePerformancePreset.MaxCount} 条，请先删除不再使用的方案。");
+                return;
+            }
+            next.Add(new HardwarePerformancePreset
+            {
+                Name = name,
+                VendorFamily = control.VendorFamily,
+                ThermalMode = control.ThermalMode.Value,
+                FanFullSpeed = control.SupportsFanFullSpeed ? control.FanFullSpeed : null,
+                FeatureValues = values
+            });
+
+            bool saved = await _savePresets(next);
+            if (_disposed) return;
+            if (saved)
+            {
+                _presetNameBox.Clear();
+                SetFeedback($"方案「{name}」已保存。");
+                RenderPresetsSection(_controller.Current.Control);
+            }
+            else SetFeedback("保存方案失败，请检查配置目录写入权限。");
         }
-        else SetFeedback("保存方案失败，请检查配置目录写入权限。");
+        finally { _presetBusy = false; }
     }
 
     private async Task DeletePresetAsync(string id)
     {
-        var next = _getPresets().Where(p => p.Id != id).Select(p => p.Copy()).ToList();
-        bool saved = await _savePresets(next);
-        if (_disposed) return;
-        SetFeedback(saved ? "方案已删除。" : "删除方案失败。");
-        if (saved) RenderPresetsSection(_controller.Current.Control);
+        if (_presetBusy)
+        {
+            SetFeedback("正在保存或删除上一个方案，请稍候…");
+            return;
+        }
+        _presetBusy = true;
+        try
+        {
+            var next = _getPresets().Where(p => p.Id != id).Select(p => p.Copy()).ToList();
+            bool saved = await _savePresets(next);
+            if (_disposed) return;
+            SetFeedback(saved ? "方案已删除。" : "删除方案失败。");
+            if (saved) RenderPresetsSection(_controller.Current.Control);
+        }
+        finally { _presetBusy = false; }
     }
 
     private void ApplyPreset(HardwarePerformancePreset preset)

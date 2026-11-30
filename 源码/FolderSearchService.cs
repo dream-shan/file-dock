@@ -13,13 +13,32 @@ internal sealed record FolderSearchResult(
     int SkippedDirectories,
     bool Truncated);
 
+// Which entries the caller is going to show. Pushing this down matters because the
+// 1000-row budget is shared: a folder holding thousands of directories would
+// otherwise exhaust it before a single matching file is collected.
+internal enum FolderSearchKind
+{
+    All,
+    FilesOnly,
+    FoldersOnly,
+    DocumentsOnly,
+    SpreadsheetsOnly,
+    ImagesOnly
+}
+
 internal static class FolderSearchService
 {
-    private const int ResultLimit = 1000;
+    internal const int ResultLimit = 1000;
+    // A junction chain or an extremely deep tree must not be able to keep the scan
+    // running forever, so descending stops at a fixed depth.
+    internal const int MaxDepth = 64;
     private static readonly StringComparer NameComparer =
         StringComparer.Create(CultureInfo.GetCultureInfo("zh-CN"), ignoreCase: true);
 
-    public static Task<FolderSearchResult> SearchAsync(string root, string query, CancellationToken token)
+    public static Task<FolderSearchResult> SearchAsync(string root, string query, CancellationToken token) =>
+        SearchAsync(root, query, FolderSearchKind.All, token);
+
+    public static Task<FolderSearchResult> SearchAsync(string root, string query, FolderSearchKind kind, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentNullException.ThrowIfNull(query);
@@ -44,99 +63,104 @@ internal static class FolderSearchService
                 RecurseSubdirectories = false,
                 IgnoreInaccessible = false,
                 ReturnSpecialDirectories = false,
+                // Hidden and system entries are filtered by the provider, not per entry.
                 AttributesToSkip = FileAttributes.Hidden | FileAttributes.System
             };
-            var items = new List<FolderItem>();
+            // Enumerating "*" is required: a name pattern would hide the subdirectories
+            // that do not match, so their matching children would never be visited.
+            const string pattern = "*";
+
+            var items = new List<FolderItem>(Math.Min(ResultLimit, 256));
             int skippedDirectories = 0;
             bool truncated = false;
 
-            // Keep only the current branch's enumerators in memory. A broad
-            // folder tree therefore does not queue every pending directory.
-            var cursors = new Stack<(IEnumerator<FileSystemInfo> Entries, bool IsRoot)>();
-            cursors.Push((new DirectoryInfo(fullRoot)
-                .EnumerateFileSystemInfos("*", options).GetEnumerator(), true));
-            try
+            // Breadth-first: one directory at a time, so a broad tree never keeps a
+            // stack of live enumerators (and their OS handles) per level.
+            var pending = new Queue<(string Path, int Depth)>();
+            pending.Enqueue((fullRoot, 0));
+            while (pending.Count > 0)
             {
-                while (cursors.Count > 0)
+                token.ThrowIfCancellationRequested();
+                var (directory, depth) = pending.Dequeue();
+                bool isRoot = depth == 0;
+
+                IEnumerator<FileSystemInfo> entries;
+                try
                 {
-                    token.ThrowIfCancellationRequested();
-                    var cursor = cursors.Peek();
-                    FileSystemInfo entry;
-                    try
-                    {
-                        if (!cursor.Entries.MoveNext())
-                        {
-                            cursors.Pop().Entries.Dispose();
-                            continue;
-                        }
-                        entry = cursor.Entries.Current;
-                    }
-                    catch (Exception error) when (!cursor.IsRoot && IsReadError(error))
-                    {
-                        skippedDirectories++;
-                        cursors.Pop().Entries.Dispose();
-                        continue;
-                    }
+                    entries = new DirectoryInfo(directory)
+                        .EnumerateFileSystemInfos(pattern, options).GetEnumerator();
+                }
+                catch (Exception error) when (!isRoot && IsReadError(error))
+                {
+                    skippedDirectories++;
+                    continue;
+                }
 
-                    token.ThrowIfCancellationRequested();
-                    FileAttributes attributes;
-                    try
+                try
+                {
+                    while (true)
                     {
-                        attributes = entry.Attributes;
-                    }
-                    catch (Exception error) when (IsReadError(error))
-                    {
-                        if (entry is DirectoryInfo)
-                            skippedDirectories++;
-                        continue;
-                    }
-                    if ((attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0)
-                        continue;
-
-                    bool isDirectory = (attributes & FileAttributes.Directory) != 0;
-                    // Match only the entry name: matching a parent's name must
-                    // not make every descendant a search result.
-                    if (entry.Name.Contains(search, StringComparison.OrdinalIgnoreCase))
-                    {
-                        long? length = null;
-                        DateTime? lastModified = null;
+                        token.ThrowIfCancellationRequested();
+                        FileSystemInfo entry;
                         try
                         {
-                            lastModified = entry.LastWriteTime;
-                            if (!isDirectory && entry is FileInfo file)
-                                length = file.Length;
+                            if (!entries.MoveNext()) break;
+                            entry = entries.Current;
                         }
-                        catch (Exception error) when (IsReadError(error)) { }
-                        items.Add(new FolderItem(entry.FullName, entry.Name, isDirectory, length, lastModified));
-                        if (items.Count >= ResultLimit)
+                        catch (Exception error) when (!isRoot && IsReadError(error))
                         {
-                            // The flag means traversal stopped at the limit;
-                            // there may be additional matching entries.
-                            truncated = true;
+                            // .NET cannot resume an enumerator that threw, so this
+                            // entry and the rest of its directory are skipped while
+                            // the overall search keeps going.
+                            skippedDirectories++;
                             break;
                         }
-                    }
 
-                    if (!isDirectory || (attributes & FileAttributes.ReparsePoint) != 0)
-                        continue;
+                        FileAttributes attributes;
+                        try
+                        {
+                            attributes = entry.Attributes;
+                        }
+                        catch (Exception error) when (IsReadError(error))
+                        {
+                            if (entry is DirectoryInfo)
+                                skippedDirectories++;
+                            continue;
+                        }
+                        if ((attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0)
+                            continue;
 
-                    token.ThrowIfCancellationRequested();
-                    try
-                    {
-                        cursors.Push((new DirectoryInfo(entry.FullName)
-                            .EnumerateFileSystemInfos("*", options).GetEnumerator(), false));
-                    }
-                    catch (Exception error) when (IsReadError(error))
-                    {
-                        skippedDirectories++;
+                        bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+                        bool matchesKind = MatchesKind(entry.Name, isDirectory, kind);
+                        // Match only the entry name: matching a parent's name must
+                        // not make every descendant a search result.
+                        if (matchesKind && entry.Name.Contains(search, StringComparison.OrdinalIgnoreCase))
+                        {
+                            long? length = null;
+                            DateTime? lastModified = null;
+                            try
+                            {
+                                lastModified = entry.LastWriteTime;
+                                if (!isDirectory && entry is FileInfo file)
+                                    length = file.Length;
+                            }
+                            catch (Exception error) when (IsReadError(error)) { }
+                            items.Add(new FolderItem(entry.FullName, entry.Name, isDirectory, length, lastModified));
+                            // Collect one extra row so "Truncated" means there really was
+                            // another match, not that the total happened to equal the limit.
+                            if (items.Count > ResultLimit) { truncated = true; break; }
+                        }
+
+                        if (!isDirectory || (attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        if (depth + 1 > MaxDepth) continue;
+                        pending.Enqueue((entry.FullName, depth + 1));
                     }
                 }
+                finally { entries.Dispose(); }
+                if (truncated) break;
             }
-            finally
-            {
-                while (cursors.Count > 0)
-                    cursors.Pop().Entries.Dispose();
-            }
+
+            if (items.Count > ResultLimit) items.RemoveRange(ResultLimit, items.Count - ResultLimit);
 
             token.ThrowIfCancellationRequested();
             items.Sort((left, right) =>
@@ -149,6 +173,34 @@ internal static class FolderSearchService
             token.ThrowIfCancellationRequested();
             return new FolderSearchResult(items, skippedDirectories, truncated);
         }, token);
+    }
+
+    internal static FolderSearchKind KindFor(string? filter) => filter switch
+    {
+        "文件夹" => FolderSearchKind.FoldersOnly,
+        "图片" => FolderSearchKind.ImagesOnly,
+        "表格" => FolderSearchKind.SpreadsheetsOnly,
+        "文档" => FolderSearchKind.DocumentsOnly,
+        null or "" or "全部" => FolderSearchKind.All,
+        _ => FolderSearchKind.FilesOnly
+    };
+
+    internal static bool MatchesKind(string name, bool isDirectory, FolderSearchKind kind)
+    {
+        if (kind == FolderSearchKind.All) return true;
+        if (kind == FolderSearchKind.FoldersOnly) return isDirectory;
+        if (isDirectory) return false;
+        if (kind == FolderSearchKind.FilesOnly) return true;
+        string ext = Path.GetExtension(name).ToLowerInvariant();
+        bool isSpreadsheet = ext is ".xls" or ".xlsx" or ".csv";
+        bool isImage = ImageFormats.IsBitmap(name) || ext == ".svg";
+        return kind switch
+        {
+            FolderSearchKind.SpreadsheetsOnly => isSpreadsheet,
+            FolderSearchKind.ImagesOnly => isImage,
+            FolderSearchKind.DocumentsOnly => !isSpreadsheet && !isImage,
+            _ => true
+        };
     }
 
     private static bool IsReadError(Exception error) =>

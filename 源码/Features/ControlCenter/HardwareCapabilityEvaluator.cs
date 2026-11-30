@@ -109,8 +109,17 @@ internal static class HardwareCapabilityEvaluator
     {
         var items = new List<HardwareCapabilityItem>(4);
         bool serviceReady = control?.Ready == true;
+        // A connected-but-unsupported service is a different problem from a
+        // missing one: telling those users to "install the service" sends them in
+        // a circle, because it is already running.
+        var status = control?.Status ?? HardwareServiceStatus.ServiceUnavailable;
+        bool serviceConnected = status is HardwareServiceStatus.ConnectedReady or HardwareServiceStatus.ConnectedUnsupported;
         bool desktopNvmlPower = identity.FormFactor != HardwareFormFactor.Laptop &&
             gpu is { ManagementLimitWatts: not null, MinLimitWatts: not null, MaxLimitWatts: not null };
+
+        string connectedLabel = !string.IsNullOrWhiteSpace(control?.VendorFamily)
+            ? $"已连接提权服务（{control!.VendorFamily}）"
+            : "已连接提权服务";
 
         // 1. Vendor performance mode
         if (serviceReady && control!.ThermalMode != null)
@@ -127,9 +136,11 @@ internal static class HardwareCapabilityEvaluator
             items.Add(new HardwareCapabilityItem(
                 "performance-mode",
                 "厂商性能模式",
-                HardwareCapabilityState.RequiresElevatedService,
-                $"检测到 {vendor.VendorFamily}",
-                $"本机已检测到 {vendor.VendorFamily} 性能模式接口（如安静 / 均衡 / 野兽 / 自定义）；安装或更新本机提权服务后即可直接切换。"));
+                serviceConnected ? HardwareCapabilityState.Unsupported : HardwareCapabilityState.RequiresElevatedService,
+                serviceConnected ? $"{connectedLabel}，未读到可切换模式" : $"检测到 {vendor.VendorFamily}",
+                serviceConnected
+                    ? "提权服务已连接，但本机 BIOS 未返回可切换的性能模式；可改用厂商自带工具或上方「电源」中的系统电源模式。"
+                    : $"本机已检测到 {vendor.VendorFamily} 性能模式接口（如安静 / 均衡 / 野兽 / 自定义）；安装或更新本机提权服务后即可直接切换。"));
         }
         else if (!string.IsNullOrWhiteSpace(vendor.ProbeError))
         {
@@ -168,20 +179,25 @@ internal static class HardwareCapabilityEvaluator
             items.Add(new HardwareCapabilityItem(
                 "power-limit",
                 "功耗控制（CPU / GPU）",
-                HardwareCapabilityState.RequiresElevatedService,
-                $"检测到 {vendor.VendorFamily} 功耗接口",
-                $"已检测到厂商自定义功耗与安全上下限接口（{string.Join(" / ", vendor.DetectedClasses.Take(3))}）。" +
-                (rangeNote.Length > 0 ? $"当前 {rangeNote}。" : "") +
-                "安装或更新本机提权服务后，将按 BIOS 安全上下限受控调节。"));
+                serviceConnected ? HardwareCapabilityState.Unsupported : HardwareCapabilityState.RequiresElevatedService,
+                serviceConnected ? $"{connectedLabel}，BIOS 未声明可写功耗表" : $"检测到 {vendor.VendorFamily} 功耗接口",
+                serviceConnected
+                    ? $"提权服务已连接，但本机 BIOS 未提供可写入的自定义功耗与温控上限。" +
+                      (rangeNote.Length > 0 ? $"当前 {rangeNote}，仅可只读监测。" : "")
+                    : $"已检测到厂商自定义功耗与安全上下限接口（{string.Join(" / ", vendor.DetectedClasses.Take(3))}）。" +
+                      (rangeNote.Length > 0 ? $"当前 {rangeNote}。" : "") +
+                      "安装或更新本机提权服务后，将按 BIOS 安全上下限受控调节。"));
         }
         else if (desktopNvmlPower)
         {
             items.Add(new HardwareCapabilityItem(
                 "power-limit",
                 "功耗控制（GPU）",
-                HardwareCapabilityState.RequiresElevatedService,
+                serviceConnected ? HardwareCapabilityState.AvailableReadOnly : HardwareCapabilityState.RequiresElevatedService,
                 $"NVIDIA 显卡可调范围 {gpu!.MinLimitWatts:F0}–{gpu.MaxLimitWatts:F0} W",
-                $"当前已只读监测 {gpu.GpuName} 实时功耗；修改桌面显卡功耗墙需要本机提权服务授权。"));
+                serviceConnected
+                    ? $"提权服务已连接，但本机未提供独立显卡功耗墙写入接口；当前只读监测 {gpu.GpuName} 实时功耗。"
+                    : $"当前已只读监测 {gpu.GpuName} 实时功耗；修改桌面显卡功耗墙需要本机提权服务授权。"));
         }
         else if (gpu?.PowerDrawWatts != null || gpu?.EnforcedLimitWatts != null)
         {
@@ -221,11 +237,13 @@ internal static class HardwareCapabilityEvaluator
             items.Add(new HardwareCapabilityItem(
                 "fan-control",
                 "风扇转速与曲线",
-                HardwareCapabilityState.RequiresElevatedService,
-                $"检测到 {vendor.VendorFamily} 风扇接口",
-                identity.FormFactor == HardwareFormFactor.Laptop
-                    ? "笔记本风扇由 EC/BIOS 托管，已检测到厂商风扇接口，安装或更新本机提权服务后可读取实时转速并控制散热。"
-                    : "已检测到厂商风扇接口，需通过本机提权服务进行受控读写。"));
+                serviceConnected ? HardwareCapabilityState.Unsupported : HardwareCapabilityState.RequiresElevatedService,
+                serviceConnected ? $"{connectedLabel}，未读到风扇数据" : $"检测到 {vendor.VendorFamily} 风扇接口",
+                serviceConnected
+                    ? "提权服务已连接，但本机未返回风扇转速或散热开关；风扇可能完全由 EC 托管。"
+                    : identity.FormFactor == HardwareFormFactor.Laptop
+                        ? "笔记本风扇由 EC/BIOS 托管，已检测到厂商风扇接口，安装或更新本机提权服务后可读取实时转速并控制散热。"
+                        : "已检测到厂商风扇接口，需通过本机提权服务进行受控读写。"));
         }
         else if (gpu?.FanPercent != null)
         {
@@ -257,7 +275,9 @@ internal static class HardwareCapabilityEvaluator
             items.Add(new HardwareCapabilityItem(
                 "overclock",
                 $"频率与超频（{scope}）",
-                HardwareCapabilityState.RequiresElevatedService,
+                serviceConnected
+                    ? (gpu?.GraphicsClockMhz != null ? HardwareCapabilityState.AvailableReadOnly : HardwareCapabilityState.Unsupported)
+                    : HardwareCapabilityState.RequiresElevatedService,
                 $"检测到 {vendor.VendorFamily} 超频接口（当前未开放写入）",
                 (clockNote.Length > 0 ? $"当前 {clockNote}。" : "") +
                 "6.2 优先开放安全的模式、功耗与散热控制；高风险超频偏移暂不写入。"));

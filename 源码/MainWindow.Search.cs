@@ -15,6 +15,7 @@ public partial class MainWindow
     private int _recursiveSearchVersion;
     private string? _recursiveSearchRoot;
     private string _recursiveSearchQuery = "";
+    private FolderSearchKind _recursiveSearchKind = FolderSearchKind.All;
     private List<EntryView> _recursiveSearchEntries = new();
     private bool _recursiveSearchPending, _recursiveSearchFailed, _recursiveSearchTruncated;
     private int _recursiveSearchSkipped;
@@ -28,18 +29,23 @@ public partial class MainWindow
         SearchBox.ToolTip = "按名称搜索当前文件夹及其子文件夹；最多显示 1000 个结果。隐藏、系统项目和子目录链接中的内容不参与搜索。";
     }
 
-    private void StartRecursiveFolderSearch(string query)
+    private void StartRecursiveFolderSearch(string query, string? filter = null)
     {
-        if (CurrentFolderPath == null || (_recursiveSearchRoot == CurrentFolderPath && _recursiveSearchQuery == query)) return;
+        if (CurrentFolderPath == null) return;
+        // The row budget is shared, so the type chip is part of the search identity:
+        // switching it re-runs the scan instead of showing a partial cached list.
+        var kind = FolderSearchService.KindFor(filter);
+        if (_recursiveSearchRoot == CurrentFolderPath && _recursiveSearchQuery == query && _recursiveSearchKind == kind) return;
         CancelRecursiveFolderSearch();
         _recursiveSearchRoot = CurrentFolderPath;
         _recursiveSearchQuery = query;
+        _recursiveSearchKind = kind;
         _recursiveSearchPending = true;
         var cancellation = _recursiveSearchCancellation = new CancellationTokenSource();
-        _recursiveSearchTask = RunRecursiveFolderSearchAsync(CurrentFolderPath, query, _recursiveSearchVersion, cancellation.Token);
+        _recursiveSearchTask = RunRecursiveFolderSearchAsync(CurrentFolderPath, query, kind, _recursiveSearchVersion, cancellation.Token);
     }
 
-    private async Task RunRecursiveFolderSearchAsync(string root, string query, int version, CancellationToken token)
+    private async Task RunRecursiveFolderSearchAsync(string root, string query, FolderSearchKind kind, int version, CancellationToken token)
     {
         bool IsCurrent() => !token.IsCancellationRequested && version == _recursiveSearchVersion && CurrentFolderPath == root && SearchBox.Text.Trim() == query && !_quitting;
         try
@@ -48,7 +54,7 @@ public partial class MainWindow
             await Task.Delay(250, token);
             if (!IsCurrent()) return;
             SetStatus("正在搜索当前文件夹和子文件夹…");
-            var result = await FolderSearchService.SearchAsync(root, query, token);
+            var result = await FolderSearchService.SearchAsync(root, query, kind, token);
             if (!IsCurrent()) return;
             foreach (var item in result.Items)
             {
@@ -98,6 +104,7 @@ public partial class MainWindow
         _recursiveSearchCancellation = null;
         _recursiveSearchRoot = null;
         _recursiveSearchQuery = "";
+        _recursiveSearchKind = FolderSearchKind.All;
         _recursiveSearchEntries.Clear();
         _recursiveSearchPending = _recursiveSearchFailed = _recursiveSearchTruncated = false;
         _recursiveSearchSkipped = 0;

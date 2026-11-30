@@ -12,7 +12,7 @@ internal static class IconVerification
     {
         foreach (bool light in new[] { false, true })
         {
-            using var stream = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/FileDock-" + (light ? "light" : "dark") + ".ico"))!.Stream;
+            using var stream = Application.GetResourceStream(new Uri("pack://application:,,,/FileDock;component/Assets/FileDock-" + (light ? "light" : "dark") + ".ico"))!.Stream;
             var decoder = new IconBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
             check(decoder.Frames.Select(f => f.PixelWidth).OrderBy(n => n).SequenceEqual(new[] {16,20,24,32,40,48,64,128,256}),
                 $"{(light ? "Light" : "Dark")} icon embeds native sizes from 16 to 256 pixels");

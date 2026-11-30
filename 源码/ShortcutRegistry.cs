@@ -107,7 +107,9 @@ internal sealed class ShortcutRegistry(IShortcutBackend backend) : IDisposable
         if (!binding.IsValidFor(key)) return new(false, key == ShortcutCatalog.Preview
             ? "请使用空格或含 Ctrl / Alt 的组合，避开文件列表已有操作。"
             : "请选择包含 Ctrl 或 Alt 的有效组合键。");
-        await _changes.WaitAsync();int reserved=0;
+        try { await _changes.WaitAsync(); }
+        catch (ObjectDisposedException) { return new(false, "程序正在退出。"); }
+        int reserved=0;
         try
         {
             if(_disposed||!_actions.TryGetValue(key,out var item))return new(false,"此动作已移除。");
@@ -125,8 +127,13 @@ internal sealed class ShortcutRegistry(IShortcutBackend backend) : IDisposable
             item.Binding=binding;item.Status=binding.Enabled?"已生效":binding.Key==0?"未设置":"已禁用";
             return new(true,"已保存："+item.Name+" · "+item.Status);
         }
-        finally{if(reserved!=0)Release(reserved);_changes.Release();}
+        finally{if(reserved!=0)Release(reserved);try{_changes.Release();}catch(ObjectDisposedException){}}
     }
     internal void Remove(string key){if(_actions.Remove(key,out var item))Release(item.NativeId);}
-    public void Dispose(){if(_disposed)return;_disposed=true;foreach(var item in _actions.Values)Release(item.NativeId);_actions.Clear();}
+    public void Dispose()
+    {
+        if(_disposed)return;_disposed=true;
+        foreach(var item in _actions.Values)Release(item.NativeId);_actions.Clear();
+        try{_changes.Dispose();}catch(ObjectDisposedException){}
+    }
 }

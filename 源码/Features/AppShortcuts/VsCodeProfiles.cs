@@ -11,11 +11,16 @@ internal static class VsCodeProfiles
 {
     internal static IReadOnlyList<string> Find(string executable, string appData)
     {
-        string portable = Path.Combine(Path.GetDirectoryName(executable)!, "data");
+        var result = new List<string>();
+        // A bare file name (no directory part) has no portable data folder; the
+        // null-forgiving Path.Combine threw instead of falling back to %APPDATA%.
+        string? directory = string.IsNullOrWhiteSpace(executable) ? null : Path.GetDirectoryName(executable);
+        string portable = string.IsNullOrEmpty(directory) ? "" : Path.Combine(directory, "data");
         string edition = Path.GetFileNameWithoutExtension(executable).Equals("Code - Insiders",
             StringComparison.OrdinalIgnoreCase) ? "Code - Insiders" : "Code";
-        string user = Directory.Exists(portable) ? Path.Combine(portable,"user-data","User") : Path.Combine(appData, edition, "User");
-        var result = new List<string>();
+        string user = !string.IsNullOrEmpty(portable) && Directory.Exists(portable)
+            ? Path.Combine(portable, "user-data", "User")
+            : Path.Combine(appData, edition, "User");
         void Add(string folder)
         {
             var path = Path.Combine(folder, "keybindings.json");
@@ -24,8 +29,15 @@ internal static class VsCodeProfiles
         Add(user);
         string profiles = Path.Combine(user, "profiles");
         if (Directory.Exists(profiles))
-            foreach (string folder in Directory.EnumerateDirectories(profiles).Order(StringComparer.OrdinalIgnoreCase))
-                Add(folder);
+        {
+            // One unreadable profile folder must not abort the whole scan.
+            try
+            {
+                foreach (string folder in Directory.EnumerateDirectories(profiles).Order(StringComparer.OrdinalIgnoreCase))
+                    Add(folder);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
         return result;
     }
 }

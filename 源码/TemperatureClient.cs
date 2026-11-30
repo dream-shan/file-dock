@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -11,10 +12,15 @@ namespace FileDockDemo;
 
 internal static class TemperatureClient
 {
+    private const uint ScManagerConnect = 0x0001;
+    private const uint ServiceQueryStatus = 0x0004;
+    private const uint ServiceRunning = 4;
+
     internal static async Task<(double? Temperature, long Samples)> ReadAsync(
         bool sample = true, CancellationToken cancellationToken = default)
     {
-        using var pipe = new NamedPipeClientStream(".", "FileDock.Temperature.v1", PipeDirection.InOut, PipeOptions.Asynchronous);
+        using var pipe = new NamedPipeClientStream(".", "FileDock.Temperature.v1", PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
         return await ReadFromPipeAsync(pipe, sample, cancellationToken, AuthenticateService,
             TimeSpan.FromSeconds(8)).ConfigureAwait(false);
     }
@@ -44,23 +50,23 @@ internal static class TemperatureClient
         }
     }
 
-    private static void AuthenticateService(NamedPipeClientStream pipe)
+    internal static void AuthenticateService(NamedPipeClientStream pipe)
     {
         // Authenticate the pipe server against Windows Service Control Manager.
         // Ordinary users can query the service but cannot change its identity.
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint processId)) throw new Win32Exception();
         if (!IsServiceProcess(processId))
-            throw new IOException("温度服务来源无法确认");
+            throw new IOException("提权服务来源无法确认");
     }
     private static bool IsServiceProcess(uint processId)
     {
-        IntPtr manager = OpenSCManager(null, null, 1), service = IntPtr.Zero;
+        IntPtr manager = OpenSCManager(null, null, ScManagerConnect), service = IntPtr.Zero;
         if (manager == IntPtr.Zero) return false;
         try
         {
-            service = OpenService(manager, "FileDockTemperature", 4);
+            service = OpenService(manager, "FileDockTemperature", ServiceQueryStatus);
             return service != IntPtr.Zero && QueryServiceStatusEx(service, 0, out var status, Marshal.SizeOf<ServiceStatus>(), out _) &&
-                status.State == 4 && status.ProcessId != 0 && status.ProcessId == processId;
+                status.State == ServiceRunning && status.ProcessId != 0 && status.ProcessId == processId;
         }
         finally { if (service != IntPtr.Zero) CloseServiceHandle(service); CloseServiceHandle(manager); }
     }
@@ -69,8 +75,8 @@ internal static class TemperatureClient
         public uint Type, State, Controls, Win32ExitCode, ServiceExitCode, CheckPoint, WaitHint, ProcessId, Flags;
     }
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint processId);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr OpenSCManager(string? machine, string? database, uint access);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
-    [DllImport("advapi32.dll")] private static extern bool QueryServiceStatusEx(IntPtr service, int level, out ServiceStatus status, int size, out int needed);
-    [DllImport("advapi32.dll")] private static extern bool CloseServiceHandle(IntPtr handle);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr OpenSCManager(string? machine, string? database, uint access);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool QueryServiceStatusEx(IntPtr service, int level, out ServiceStatus status, int size, out int needed);
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool CloseServiceHandle(IntPtr handle);
 }

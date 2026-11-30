@@ -47,18 +47,27 @@ internal sealed class AudioController : IDisposable
         if(_thread!=null)return;
         _thread=new Thread(()=>{
             try{foreach(var action in _queue.GetConsumingEnumerable()){try{action();}catch{/* Each command reports its own generation-scoped error. */}}}
-            finally{try{_backend?.Dispose();}catch{} _backend=null;}
+            finally{try{_backend?.Dispose();}catch{} _backend=null;try{_queue.Dispose();}catch{}}
         }){IsBackground=true,Name="FileDock audio control"};
         _thread.SetApartmentState(ApartmentState.MTA);_thread.Start();
     }
     private int Generation{get{lock(_gate)return _generation;}}
     private bool IsCurrent(int generation){lock(_gate)return !_disposed&&_active&&generation==_generation;}
-    private void Enqueue(Action action){lock(_gate){if(_disposed)return;EnsureThread();_queue.Add(action);}}
+    private void Enqueue(Action action, bool requireActive = false)
+    {
+        lock(_gate)
+        {
+            if(_disposed || (requireActive && !_active)) return;
+            EnsureThread();
+            _queue.Add(action);
+        }
+    }
     internal void SetActive(bool active)
     {
         int generation;
-        lock(_gate){if(_disposed||_active==active)return;_active=active;generation=++_generation;}
-        if(!active){Enqueue(()=>{try{_backend?.Stop();}catch{} });return;}
+        bool hasThread;
+        lock(_gate){if(_disposed||_active==active)return;_active=active;generation=++_generation;hasThread=_thread!=null;}
+        if(!active){if(hasThread)Enqueue(()=>{try{_backend?.Stop();}catch{} });return;}
         Current=AudioSnapshot.Empty("正在读取音频设备…");Changed?.Invoke(Current);
         Enqueue(()=>{
             if(!IsCurrent(generation))return;
@@ -68,14 +77,17 @@ internal sealed class AudioController : IDisposable
     }
     private void Invalidate(AudioChange change,int generation)
     {
-        if(!IsCurrent(generation))return;
+        // The generation check has to happen inside the same lock that reads and
+        // resets _pendingFlags: checking outside let a callback from a stopped
+        // session schedule a refresh against the next generation's backend.
         lock(_gate)
         {
-            if(_disposed)return;
+            if(_disposed||!_active||generation!=_generation)return;
             if(_pendingGeneration!=generation){_pendingGeneration=generation;_pendingFlags=0;}
             bool schedule=_pendingFlags==0;_pendingFlags|=(int)change;
-            if(schedule)_queue.Add(()=>{
-                AudioChange flags;lock(_gate){if(_pendingGeneration!=generation)return;flags=(AudioChange)_pendingFlags;_pendingFlags=0;}
+            if(!schedule)return;
+            _queue.Add(()=>{
+                AudioChange flags;lock(_gate){if(_disposed||_pendingGeneration!=generation)return;flags=(AudioChange)_pendingFlags;_pendingFlags=0;}
                 if(!IsCurrent(generation)||_backend==null)return;
                 try{Publish(_backend.Read(_output,_microphone,flags),generation);}catch(Exception error){Publish(AudioSnapshot.Empty("刷新失败："+error.Message),generation);}
             });
@@ -87,7 +99,7 @@ internal sealed class AudioController : IDisposable
             if(!IsCurrent(generation))return;
             try{_backend??=_factory();_backend.Start(change=>Invalidate(change,generation));Publish(_backend.Read(_output,_microphone,AudioChange.All),generation);}
             catch(Exception error){Publish(AudioSnapshot.Empty("刷新失败："+error.Message),generation);}
-        });
+        }, requireActive: true);
     }
     internal void SelectDevice(bool input,string? id)
     {
@@ -95,7 +107,7 @@ internal sealed class AudioController : IDisposable
             if(!IsCurrent(generation)||_backend==null)return;
             if(input)_microphone=id;else _output=id;
             try{Publish(_backend.Read(_output,_microphone,AudioChange.All),generation);}catch(Exception error){Publish(AudioSnapshot.Empty("设备选择失败："+error.Message),generation);}
-        });
+        }, requireActive: true);
     }
     internal void SetLevel(AudioTarget target,int? volume=null,bool? mute=null)
     {
@@ -106,7 +118,7 @@ internal sealed class AudioController : IDisposable
             catch(Exception exception){error="调节失败："+exception.Message;}
             try{var snapshot=_backend.Read(_output,_microphone,error==null?AudioChange.Values:AudioChange.All);Publish(error==null?snapshot:snapshot with{Error=error},generation);}
             catch(Exception exception){Publish(AudioSnapshot.Empty(error??"读取失败："+exception.Message),generation);}
-        });
+        }, requireActive: true);
     }
     private void Publish(AudioSnapshot snapshot,int generation)
     {
@@ -120,7 +132,13 @@ internal sealed class AudioController : IDisposable
     }
     public void Dispose()
     {
-        lock(_gate){if(_disposed)return;_disposed=true;_active=false;_generation++;_queue.CompleteAdding();Changed=null;}
-        if(_thread!=null&&_thread!=Thread.CurrentThread)_thread.Join(1500);
+        lock(_gate)
+        {
+            if(_disposed)return;
+            _disposed=true;_active=false;_generation++;Changed=null;
+            if(_thread==null){_queue.Dispose();return;}
+            _queue.CompleteAdding();
+        }
+        if(_thread!=Thread.CurrentThread)_thread.Join(1500);
     }
 }

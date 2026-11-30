@@ -112,15 +112,34 @@ public sealed class StorageService
         if(state.WindowPinKey<1||state.WindowPinKey>254||(state.WindowPinModifiers&3)==0||(state.WindowPinModifiers&~15u)!=0)
         {state.WindowPinKey=0x54;state.WindowPinModifiers=3;}
         state.Applications??=[];
-        if(state.Applications.Any(a=>a==null||string.IsNullOrWhiteSpace(a.Id)||string.IsNullOrWhiteSpace(a.DisplayName)||string.IsNullOrWhiteSpace(a.Path)||a.Arguments==null||a.WorkingDirectory==null||!ApplicationEntry.Supported(a.Path))||state.Applications.Select(a=>a.Id).Distinct().Count()!=state.Applications.Count)
+        foreach(var app in state.Applications)if(app!=null){app.AppId??="";app.Path??="";}
+        if(state.Applications.Any(a=>a==null||string.IsNullOrWhiteSpace(a.Id)||string.IsNullOrWhiteSpace(a.DisplayName)||a.Arguments==null||a.WorkingDirectory==null||!a.IsValid())||state.Applications.Select(a=>a.Id).Distinct().Count()!=state.Applications.Count)
             throw new InvalidDataException("应用入口配置无效。");
+        state.HiddenApplicationIds??=[];
+        if(state.HiddenApplicationIds.Any(id=>!ApplicationEntry.IsValidAppId(id)))
+            throw new InvalidDataException("隐藏应用配置无效。");
+        state.HiddenApplicationIds=state.HiddenApplicationIds.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        state.PromotedApplicationIds??=[];
+        if(state.PromotedApplicationIds.Any(id=>!ApplicationEntry.IsValidAppId(id)))
+            throw new InvalidDataException("主列表应用配置无效。");
+        state.PromotedApplicationIds=state.PromotedApplicationIds.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        state.DemotedApplicationIds??=[];
+        if(state.DemotedApplicationIds.Any(id=>!ApplicationEntry.IsValidAppId(id)))
+            throw new InvalidDataException("收纳应用配置无效。");
+        state.DemotedApplicationIds=state.DemotedApplicationIds.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        state.CommonApplicationOrder??=[];
+        if(state.CommonApplicationOrder.Any(key=>string.IsNullOrWhiteSpace(key)||key.Any(char.IsControl)))
+            throw new InvalidDataException("常用软件排序配置无效。");
+        state.CommonApplicationOrder=state.CommonApplicationOrder.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         ShortcutCatalog.Normalize(state);
         AppShortcutGroup.Validate(state);
         Features.ControlCenter.HardwarePerformancePreset.Validate(state);
         state.PanelWidth=Math.Clamp(state.PanelWidth,380,4000);state.PanelHeight=Math.Clamp(state.PanelHeight,480,4000);
         state.EmptyAreaTransparency=Math.Clamp(state.EmptyAreaTransparency,0,85);
         state.Countdowns??=[];
-        if(state.Countdowns.Any(p=>p==null||string.IsNullOrWhiteSpace(p.Id)||string.IsNullOrWhiteSpace(p.Title)||p.Title.Length>80))throw new InvalidDataException("重要日数据无效。");
+        if(state.Countdowns.Any(p=>p==null||string.IsNullOrWhiteSpace(p.Id)||string.IsNullOrWhiteSpace(p.Title)||p.Title.Length>80)||
+           state.Countdowns.Select(p=>p.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=state.Countdowns.Count)
+            throw new InvalidDataException("重要日数据无效。");
         if(state.Plans!=null)foreach(var plan in state.Plans)if(plan!=null)PlanRules.Normalize(plan);
         if(state.Plans is null || state.Plans.Any(p=>p is null || string.IsNullOrWhiteSpace(p.Id) || string.IsNullOrWhiteSpace(p.Title) || p.Level<0 || p.Level>3 || p.Notes is null || p.Time is null) || state.Plans.Select(p=>p.Id).Distinct().Count()!=state.Plans.Count)
             throw new InvalidDataException("计划记录无效。");
@@ -129,6 +148,8 @@ public sealed class StorageService
         if (state.Pins.Any(entry => entry is null || string.IsNullOrWhiteSpace(entry.Path) ||
                                     string.IsNullOrWhiteSpace(entry.Id) || entry.DisplayName is null))
             throw new InvalidDataException("配置文件中的文件记录无效。");
+        if (state.Pins.Select(entry => entry.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != state.Pins.Count)
+            throw new InvalidDataException("配置文件中的文件记录存在重复标识。");
         if ((state.PanelLeft.HasValue != state.PanelTop.HasValue) || (state.PanelLeft.HasValue && (!double.IsFinite(state.PanelLeft.Value) || !double.IsFinite(state.PanelTop!.Value)))) throw new InvalidDataException("窗口展开位置无效。");
         if (state.DockSide is not ("Left" or "Right") || !double.IsFinite(state.DockTop))
             throw new InvalidDataException("配置文件中的窗口位置无效。");

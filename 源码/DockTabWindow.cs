@@ -119,7 +119,23 @@ internal sealed class DockTabWindow : Form
         NativeMethods.SetWindowDisplayAffinity(Handle, 0);
         EnsureTopmost();Invalidate();
     }
-    protected override void OnDpiChanged(DpiChangedEventArgs e) { base.OnDpiChanged(e); UpdateShape(); }
+    private bool _repositioning;
+    internal void PlacePhysical(int x, int y, int widthPx, int heightPx)
+    {
+        _repositioning = true;
+        try
+        {
+            SetBounds(x, y, widthPx, heightPx);
+            if (IsHandleCreated) NativeMethods.RoundEdgeWindow(Handle, Width, Height);
+        }
+        finally { _repositioning = false; }
+    }
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        UpdateShape();
+        if (!_repositioning && !IsDisposed) _owner?.Dispatcher.BeginInvoke(() => _owner.PositionDock());
+    }
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e); float scale = (float)ScaleFactor;

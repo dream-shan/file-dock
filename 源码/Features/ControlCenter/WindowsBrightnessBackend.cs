@@ -57,7 +57,10 @@ internal sealed class WindowsBrightnessBackend:IBrightnessBackend
             using var query=new ManagementObjectSearcher(new ManagementScope("root\\wmi"),new ObjectQuery("SELECT InstanceName,CurrentBrightness FROM WmiMonitorBrightness WHERE Active=TRUE"),new EnumerationOptions{Timeout=TimeSpan.FromSeconds(4)});
             using var results=query.Get();foreach(ManagementObject row in results)using(row)
             {
-                string instance=(string)row["InstanceName"];values.Add((instance,Convert.ToInt32(row["CurrentBrightness"])));
+                // WMI can return DBNull or omit the property entirely, which made the
+                // hard cast throw an InvalidCastException the catch clauses missed.
+                if(row["InstanceName"] as string is not { Length:>0 } instance)continue;
+                values.Add((instance,Convert.ToInt32(row["CurrentBrightness"])));
             }
         }catch(ManagementException){}catch(COMException){}catch(UnauthorizedAccessException){}
         return UniqueWmiValues(values);
@@ -111,7 +114,12 @@ internal sealed class WindowsBrightnessBackend:IBrightnessBackend
     public BrightnessSnapshot Read()
     {
         if(!_enabled)return BrightnessSnapshot.Empty();
-        var wmi=WmiValues();if(Interlocked.Exchange(ref _dirty,0)!=0)Rebuild(wmi);
+        var wmi=WmiValues();
+        if(Interlocked.Exchange(ref _dirty,0)!=0)
+        {
+            try{Rebuild(wmi);}
+            catch{Interlocked.Exchange(ref _dirty,1);throw;}
+        }
         var values=new List<BrightnessDevice>();
         foreach(var entry in _devices.Values)
         {
@@ -146,7 +154,7 @@ internal sealed class WindowsBrightnessBackend:IBrightnessBackend
             using var results=query.Get();bool found=false;
             foreach(ManagementObject row in results)using(row)
             {
-                if((string)row["InstanceName"]!=entry.Wmi)continue;
+                if(row["InstanceName"] as string!=entry.Wmi)continue;
                 Validate(target);object? result=row.InvokeMethod("WmiSetBrightness",new object[]{0u,(byte)percent});
                 if(result!=null&&Convert.ToUInt32(result)!=0)throw new InvalidOperationException("Windows 拒绝了亮度设置。");found=true;break;
             }

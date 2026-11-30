@@ -29,7 +29,7 @@ try {
     # Use notices shipped with the exact runtime packages restored above.
     $assets = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'obj\project.assets.json') | ConvertFrom-Json
     $cache = @($assets.packageFolders.PSObject.Properties.Name)[0]
-    [xml]$project = Get-Content -LiteralPath $main
+    [xml]$project = Get-Content -Raw -Encoding UTF8 -LiteralPath $main
     $runtime = [string]$project.Project.PropertyGroup.FileDockRuntimeVersion
     $windowsSdk = [string]$project.Project.PropertyGroup.WindowsSdkPackageVersion
     $downloads = @($assets.project.frameworks.PSObject.Properties.Value.downloadDependencies)

@@ -23,7 +23,22 @@ internal static class MarkdownPreview
         .Build();
     private static readonly FontFamily CodeFont = new("Consolas, Microsoft YaHei UI");
 
-    internal static MarkdownDocument Parse(string source) => Markdown.Parse(source, Pipeline);
+    internal static MarkdownDocument Parse(string source)
+    {
+        try { return Markdown.Parse(source, Pipeline); }
+        catch (ArgumentException)
+        {
+            // Markdig refuses pathologically nested input at its own 128-level limit.
+            // Fall back to the raw text so one hostile file cannot fail the preview.
+            var fallback = new MarkdownDocument();
+            bool truncated = source.Length > 20000;
+            var paragraph = new ParagraphBlock { Inline = new ContainerInline() };
+            paragraph.Inline.AppendChild(new LiteralInline(truncated ? source[..20000] : source));
+            fallback.Add(paragraph);
+            if (truncated) fallback.SetData("FileDock.Truncated", true);
+            return fallback;
+        }
+    }
 
     internal static FrameworkElement Create(string source) => Create(Parse(source));
 
@@ -38,7 +53,7 @@ internal static class MarkdownPreview
         document.SetResourceReference(FlowDocument.ForegroundProperty, "Ink");
         var context = new DocumentBuilder();
         context.AddBlocks(source, document.Blocks);
-        if (context.Truncated)
+        if (context.Truncated || source.GetData("FileDock.Truncated") is true)
         {
             var note = new Paragraph(new Run("阅读视图仅显示部分内容。可切换到原文。"));
             note.SetResourceReference(TextElement.ForegroundProperty, "Muted");
@@ -59,7 +74,12 @@ internal static class MarkdownPreview
     private sealed class DocumentBuilder
     {
         private const int MaximumColumns = 16;
+        // Block and inline containers recurse through RenderBlock/AddInlines. A document
+        // with thousands of nested quotes or emphasis would exhaust the stack, so anything
+        // past this depth is flattened to plain text and the view reports truncation.
+        private const int MaximumDepth = 24;
         private int _remaining = 2048;
+        private int _depth;
         internal bool Truncated { get; private set; }
 
         private bool TakeElement()
@@ -75,10 +95,67 @@ internal static class MarkdownPreview
 
         internal void AddBlocks(ContainerBlock source, BlockCollection target)
         {
-            foreach (var block in source)
+            if (_depth >= MaximumDepth)
             {
-                if (!TakeElement()) break;
-                if (RenderBlock(block) is { } element) target.Add(element);
+                target.Add(FlattenedParagraph(source));
+                return;
+            }
+            _depth++;
+            try
+            {
+                foreach (var block in source)
+                {
+                    if (!TakeElement()) break;
+                    if (RenderBlock(block) is { } element) target.Add(element);
+                }
+            }
+            finally { _depth--; }
+        }
+
+        private Paragraph FlattenedParagraph(ContainerBlock source)
+        {
+            Truncated = true;
+            var paragraph = new Paragraph(new Run(FlattenedText(source))) { Margin = new Thickness(0, 0, 0, 8) };
+            return paragraph;
+        }
+
+        private static string FlattenedText(ContainerBlock source)
+        {
+            var text = new System.Text.StringBuilder();
+            var stack = new System.Collections.Generic.Stack<Markdig.Syntax.Block>();
+            for (int i = source.Count - 1; i >= 0; i--) stack.Push(source[i]);
+            while (stack.Count > 0 && text.Length < 4000)
+            {
+                switch (stack.Pop())
+                {
+                    case LeafBlock leaf:
+                        if (leaf.Inline != null) AppendInlineText(leaf.Inline, text);
+                        else if (leaf.Lines.Count > 0) text.Append(leaf.Lines.ToString());
+                        text.Append(' ');
+                        break;
+                    case ContainerBlock container:
+                        for (int i = container.Count - 1; i >= 0; i--) stack.Push(container[i]);
+                        break;
+                }
+            }
+            return text.ToString().Trim();
+        }
+
+        private static void AppendInlineText(ContainerInline source, System.Text.StringBuilder text)
+        {
+            var stack = new System.Collections.Generic.Stack<Markdig.Syntax.Inlines.Inline>();
+            for (var node = source.LastChild; node != null; node = node.PreviousSibling) stack.Push(node);
+            while (stack.Count > 0 && text.Length < 4000)
+            {
+                switch (stack.Pop())
+                {
+                    case LiteralInline literal: text.Append(literal.Content.ToString()); break;
+                    case CodeInline code: text.Append(code.Content); break;
+                    case LineBreakInline: text.Append(' '); break;
+                    case ContainerInline container:
+                        for (var node = container.LastChild; node != null; node = node.PreviousSibling) stack.Push(node);
+                        break;
+                }
             }
         }
 
@@ -201,40 +278,54 @@ internal static class MarkdownPreview
 
         private void AddInlines(ContainerInline? source, InlineCollection target)
         {
-            for (var node = source?.FirstChild; node != null; node = node.NextSibling)
+            if (source == null) return;
+            if (_depth >= MaximumDepth)
             {
-                if (!TakeElement()) break;
-                switch (node)
+                Truncated = true;
+                var flattened = new System.Text.StringBuilder();
+                AppendInlineText(source, flattened);
+                target.Add(new Run(flattened.ToString()));
+                return;
+            }
+            _depth++;
+            try
+            {
+                for (var node = source.FirstChild; node != null; node = node.NextSibling)
                 {
-                    case LiteralInline literal:
-                        target.Add(new Run(literal.Content.ToString()));
-                        break;
-                    case HtmlEntityInline entity:
-                        target.Add(new Run(entity.Transcoded.ToString()));
-                        break;
-                    case CodeInline code:
-                        var span = new Run(code.Content) { FontFamily = CodeFont };
-                        span.SetResourceReference(TextElement.BackgroundProperty, "Surface");
-                        target.Add(span);
-                        break;
-                    case LineBreakInline newline:
-                        if (newline.IsHard) target.Add(new LineBreak());
-                        else target.Add(new Run(" "));
-                        break;
-                    case EmphasisInline emphasis:
-                        Span formatted = emphasis.DelimiterCount == 2 ? new Bold() : new Italic();
-                        AddInlines(emphasis, formatted.Inlines);
-                        target.Add(formatted);
-                        break;
-                    case AutolinkInline autolink:
-                        target.Add(new Run(autolink.Url));
-                        break;
-                    case LinkInline link:
-                        // Render the label as inert text.
-                        AddInlines(link, target);
-                        break;
+                    if (!TakeElement()) break;
+                    switch (node)
+                    {
+                        case LiteralInline literal:
+                            target.Add(new Run(literal.Content.ToString()));
+                            break;
+                        case HtmlEntityInline entity:
+                            target.Add(new Run(entity.Transcoded.ToString()));
+                            break;
+                        case CodeInline code:
+                            var span = new Run(code.Content) { FontFamily = CodeFont };
+                            span.SetResourceReference(TextElement.BackgroundProperty, "Surface");
+                            target.Add(span);
+                            break;
+                        case LineBreakInline newline:
+                            if (newline.IsHard) target.Add(new LineBreak());
+                            else target.Add(new Run(" "));
+                            break;
+                        case EmphasisInline emphasis:
+                            Span formatted = emphasis.DelimiterCount == 2 ? new Bold() : new Italic();
+                            AddInlines(emphasis, formatted.Inlines);
+                            target.Add(formatted);
+                            break;
+                        case AutolinkInline autolink:
+                            target.Add(new Run(autolink.Url));
+                            break;
+                        case LinkInline link:
+                            // Render the label as inert text.
+                            AddInlines(link, target);
+                            break;
+                    }
                 }
             }
+            finally { _depth--; }
         }
     }
 }

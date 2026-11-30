@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:FileDockDemo"
         xmlns:planner="clr-namespace:FileDockDemo.Features.Planner"
-        Title="文件坞" Icon="Assets/FileDock-dark.ico" Width="380" Height="500" MinWidth="380" MinHeight="480"
+        Title="文件坞" Icon="pack://application:,,,/FileDock;component/Assets/FileDock-dark.ico" Width="380" Height="500" MinWidth="380" MinHeight="480"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" PreviewMouseLeftButtonDown="MovePanelFromSurface"
         ResizeMode="CanResizeWithGrip" ShowInTaskbar="False"
         FontFamily="Segoe UI Variable, Microsoft YaHei UI, Segoe UI" FontSize="13" Foreground="{DynamicResource Ink}"
@@ -13,49 +13,7 @@
         DragOver="Window_DragOver" Drop="Window_Drop">
     <Window.Resources>
         <local:HalfWidthConverter x:Key="HalfWidth" />
-        <Style x:Key="QuietFocusVisual" TargetType="Control">
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Control">
-                        <Border Margin="1" CornerRadius="10" BorderThickness="1.5"
-                                BorderBrush="{DynamicResource Accent}" IsHitTestVisible="False" />
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style TargetType="Button" x:Key="QuietButton">
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Foreground" Value="{DynamicResource Muted}" />
-            <Setter Property="BorderThickness" Value="0" />
-            <Setter Property="Padding" Value="9,5" />
-            <Setter Property="Cursor" Value="Hand" />
-            <Setter Property="VerticalContentAlignment" Value="Center" />
-            <Setter Property="HorizontalContentAlignment" Value="Center" />
-            <Setter Property="FocusVisualStyle" Value="{StaticResource QuietFocusVisual}" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="ButtonBorder" Background="{TemplateBinding Background}" CornerRadius="9"
-                                Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ButtonBorder" Property="Background" Value="{DynamicResource Hover}" />
-                                <Setter Property="Foreground" Value="{DynamicResource Accent}" />
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="ButtonBorder" Property="Background" Value="{DynamicResource Pressed}" />
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Opacity" Value="0.45" />
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- QuietFocusVisual / QuietButton 由 ThemeResources.xaml 统一提供（ThemePalette.Apply 在 InitializeComponent 之前装载）。 -->
         <Style TargetType="Button" x:Key="IconButton" BasedOn="{StaticResource QuietButton}">
             <Setter Property="Width" Value="30" />
             <Setter Property="Height" Value="30" />
@@ -395,7 +353,7 @@
             <ToggleButton x:Name="ApplicationsPageTab" Style="{StaticResource PageTabStyle}" Content="&#xE71D;" Tag="Applications" Click="PageTab_Click" ToolTip="应用：固定程序入口" AutomationProperties.Name="应用页" />
             <ToggleButton x:Name="FilesPageTab" Style="{StaticResource PageTabStyle}" Content="&#xE8B7;" Tag="Files" Click="PageTab_Click" ToolTip="文件：常用、浏览和搜索" AutomationProperties.Name="文件页" />
             <ToggleButton x:Name="PlannerPageTab" Style="{StaticResource PageTabStyle}" Content="&#xE73A;" Tag="Planner" Click="PageTab_Click" ToolTip="安排：今日清单和重要日期" AutomationProperties.Name="安排页" />
-            <ToggleButton x:Name="ControlPageTab" Style="{StaticResource PageTabStyle}" Content="&#xE713;" Tag="Control" Click="PageTab_Click" ToolTip="控制：声音与音频设备" AutomationProperties.Name="控制页" />
+            <ToggleButton x:Name="ControlPageTab" Style="{StaticResource PageTabStyle}" Content="&#xE9E9;" Tag="Control" Click="PageTab_Click" ToolTip="控制：声音、亮度、电源、无线与硬件" AutomationProperties.Name="控制页" />
             <ToggleButton x:Name="PerformancePageTab" Style="{StaticResource PageTabStyle}" Content="&#xE9D9;" Tag="Performance" Click="PageTab_Click" ToolTip="性能：电脑状态" AutomationProperties.Name="性能页" />
             <ToggleButton x:Name="ToolsPageTab" Style="{StaticResource PageTabStyle}" Content="&#xE90F;" Tag="Tools" Click="PageTab_Click" ToolTip="工具：常用桌面工具" AutomationProperties.Name="工具页" />
         </StackPanel>

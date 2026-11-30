@@ -20,6 +20,7 @@
 # Editor and internal verification output
 .vs/
 .idea/
+.workbuddy-ai/
 *.user
 *.suo
 /work/

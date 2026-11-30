@@ -11,6 +11,26 @@ using System.Windows.Media.Imaging;
 
 namespace FileDockDemo;
 
+/// <summary>
+/// Single source of truth for "this file can be decoded by WIC". SVG and other vector
+/// formats look like images to the user but cannot go through the bitmap pipeline, so
+/// thumbnails, hover previews and clipboard image copies must all ask this helper.
+/// </summary>
+internal static class ImageFormats
+{
+    private static readonly HashSet<string> BitmapExtensions = new(StringComparer.OrdinalIgnoreCase)
+    { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".ico" };
+
+    internal static bool IsBitmap(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        string extension;
+        try { extension = Path.GetExtension(path); }
+        catch (ArgumentException) { return false; }
+        return BitmapExtensions.Contains(extension);
+    }
+}
+
 internal static class ImageLoader
 {
     private record Cached(string Key, BitmapSource? Image);
@@ -24,6 +44,12 @@ internal static class ImageLoader
         int previewWidth = 720, int previewHeight = 560, bool originalPixels = false)
     {
         int generation; lock (Cache) generation = _cacheGeneration;
+        // 先做一次不占解码槽位的缓存探测：命中时直接返回，避免缩略图排在一次解码之后。
+        if (!preview)
+        {
+            var hit = await Task.Run(() => ProbeCache(path, generation), token);
+            if (hit != null) return hit;
+        }
         await Workers.WaitAsync(token);
         try
         {
@@ -32,23 +58,20 @@ internal static class ImageLoader
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var info = new FileInfo(path);
-                    if (!info.Exists || info.Length > 100 * 1024 * 1024) return null;
-                    string key = path.ToUpperInvariant() + "|" + info.LastWriteTimeUtc.Ticks + "|" + info.Length;
-                    if (!preview)
-                    {
-                        lock (Cache)
-                            for (var node = Cache.First; node != null; node = node.Next)
-                                if (node.Value.Key == key) { var item = node.Value; Cache.Remove(node); Cache.AddFirst(item); return item.Image; }
-                    }
+                    string? key = KeyFor(path);
+                    if (key == null) return null;
                     BitmapSource? result = null;
                     try
                     {
                         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                         var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+                        if (decoder.Frames.Count == 0) return null;
                         int width = decoder.Frames[0].PixelWidth, height = decoder.Frames[0].PixelHeight;
+                        if (width <= 0 || height <= 0) return null;
                         if ((long)width * height > 200_000_000) return null;
                         if (originalPixels && (long)width * height > 32_000_000) return null;
+                        // 极端长宽比（如 1×200000）在缩放解码时会分配异常大的中间位图，直接放弃。
+                        if (Math.Max(width, height) / (long)Math.Max(1, Math.Min(width, height)) > 512) return null;
                         token.ThrowIfCancellationRequested();
                         stream.Position = 0;
                         int maxWidth = preview ? previewWidth : 96, maxHeight = preview ? previewHeight : 96;
@@ -63,13 +86,42 @@ internal static class ImageLoader
                     }
                     catch (Exception ex) when (ex is IOException or NotSupportedException or ArgumentException or System.Runtime.InteropServices.COMException or InvalidOperationException) { }
                     token.ThrowIfCancellationRequested();
-                    if (!preview) lock (Cache) { if (generation != _cacheGeneration) return result; Cache.AddFirst(new Cached(key, result)); while (Cache.Count > 64) Cache.RemoveLast(); }
+                    // 解码失败（临时占用/损坏）不写入缓存，否则同一路径会一直命中空结果。
+                    if (!preview && result != null) lock (Cache) { if (generation != _cacheGeneration) return result; Cache.AddFirst(new Cached(key, result)); while (Cache.Count > 64) Cache.RemoveLast(); }
                     return result;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
             }, token);
         }
         finally { Workers.Release(); }
+    }
+
+    private static string? KeyFor(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length > 100 * 1024 * 1024) return null;
+            return path.ToUpperInvariant() + "|" + info.LastWriteTimeUtc.Ticks + "|" + info.Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    private static BitmapSource? ProbeCache(string path, int generation)
+    {
+        string? key = KeyFor(path);
+        if (key == null) return null;
+        lock (Cache)
+        {
+            if (generation != _cacheGeneration) return null;
+            for (var node = Cache.First; node != null; node = node.Next)
+                if (node.Value.Key == key)
+                {
+                    if (node.Value.Image == null) return null;
+                    var item = node.Value; Cache.Remove(node); Cache.AddFirst(item); return item.Image;
+                }
+        }
+        return null;
     }
 }
 
@@ -85,6 +137,7 @@ public sealed class EntryThumbnail : Grid
         HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,Visibility=Visibility.Collapsed };
     private CancellationTokenSource? _thumbnailRequest, _previewRequest;
     private ToolTip? _tip;
+    private RoutedEventHandler? _tipOpened, _tipClosed;
     private ListBoxItem? _row;
 
     public EntryThumbnail()
@@ -102,13 +155,25 @@ public sealed class EntryThumbnail : Grid
     {
         _thumbnailRequest?.Cancel(); _thumbnailRequest?.Dispose(); _thumbnailRequest = null;
         ClosePreview();
-        if (_tip != null) _tip.IsOpen = false;
+        // Detach before dropping the reference: a tooltip opened by a recycled row would
+        // otherwise run its handler against a released thumbnail and its stale token.
+        var tip = _tip;
+        _tip = null;
+        if (tip != null)
+        {
+            if (_tipOpened != null) tip.Opened -= _tipOpened;
+            if (_tipClosed != null) tip.Closed -= _tipClosed;
+            _tipOpened = _tipClosed = null;
+            tip.IsOpen = false;
+            tip.Content = null;
+        }
+        if (_row != null) { _row.ToolTip = null; _row = null; }
         _image.Source = null;
     }
-    private void ClosePreview()
+    private void ClosePreview(ToolTip? tip = null)
     {
         _previewRequest?.Cancel(); _previewRequest?.Dispose(); _previewRequest = null;
-        if (_tip != null) _tip.Content = null;
+        if (_tip != null && (tip == null || ReferenceEquals(_tip, tip))) _tip.Content = null;
     }
     private async void Refresh()
     {
@@ -124,33 +189,24 @@ public sealed class EntryThumbnail : Grid
         if (_row != null)
         {
             _row.ToolTip = entry.Path;
-            if (entry.Kind == "图片")
+            if (entry.Kind == "图片" && ImageFormats.IsBitmap(entry.Path))
             {
-                _tip = new ToolTip { Padding = new Thickness(10), MaxWidth = 390,
+                var tip = new ToolTip { Padding = new Thickness(10), MaxWidth = 390,
                     PlacementTarget = _row, Placement = Window.GetWindow(this) is MainWindow owner && owner.State.DockSide == "Left" ? PlacementMode.Right : PlacementMode.Left };
-                _tip.Opened += async (_, _) =>
-                {
-                    ClosePreview();
-                    var request = _previewRequest = new CancellationTokenSource();
-                    _tip.Content = new TextBlock { Text = "正在加载预览…" };
-                    try
-                    {
-                        var bitmap = await ImageLoader.LoadAsync(entry.Path, true, request.Token);
-                        if (request.IsCancellationRequested || !_tip.IsOpen) return;
-                        var panel = new StackPanel();
-                        if (bitmap != null) panel.Children.Add(new Image { Source = bitmap, MaxWidth = 360, MaxHeight = 280, Stretch = Stretch.Uniform });
-                        panel.Children.Add(new TextBlock { Text = bitmap == null ? "无法预览此图片，可单击用默认应用打开" : entry.DisplayName, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0), MaxWidth = 360 });
-                        _tip.Content = panel;
-                    }
-                    catch (OperationCanceledException) { }
-                };
-                _tip.Closed += (_, _) => ClosePreview();
-                _row.ToolTip = _tip;
+                RoutedEventHandler opened = async (_, _) => await ShowHoverPreviewAsync(tip, entry);
+                RoutedEventHandler closed = (_, _) => ClosePreview(tip);
+                tip.Opened += opened;
+                tip.Closed += closed;
+                _tip = tip;
+                _tipOpened = opened;
+                _tipClosed = closed;
+                _row.ToolTip = tip;
                 ToolTipService.SetInitialShowDelay(_row, 350);
                 ToolTipService.SetShowDuration(_row, 60000);
             }
         }
-        if (entry.Kind != "图片") return;
+        // 矢量图（如 .svg）无法经 WIC 解码，保持图标即可，不发起缩略图请求。
+        if (entry.Kind != "图片" || !ImageFormats.IsBitmap(entry.Path)) return;
         var thumbnail = _thumbnailRequest = new CancellationTokenSource();
         try
         {
@@ -160,5 +216,29 @@ public sealed class EntryThumbnail : Grid
             _glyph.Visibility = bitmap == null ? Visibility.Visible : Visibility.Collapsed;
         }
         catch (OperationCanceledException) { }
+        catch (Exception ex) { DiagnosticLog.Error("image-thumbnail-refresh", ex); }
+    }
+
+    // Hover preview work is bound to the tooltip instance and token captured when it
+    // started; nothing here touches the mutable _tip field after an await.
+    private async Task ShowHoverPreviewAsync(ToolTip tip, EntryView entry)
+    {
+        if (!ReferenceEquals(_tip, tip) || !tip.IsOpen) return;
+        ClosePreview();
+        var request = new CancellationTokenSource();
+        _previewRequest = request;
+        var token = request.Token;
+        tip.Content = new TextBlock { Text = "正在加载预览…" };
+        try
+        {
+            var bitmap = await ImageLoader.LoadAsync(entry.Path, true, token);
+            if (!ReferenceEquals(_tip, tip) || token.IsCancellationRequested || !tip.IsOpen) return;
+            var panel = new StackPanel();
+            if (bitmap != null) panel.Children.Add(new Image { Source = bitmap, MaxWidth = 360, MaxHeight = 280, Stretch = Stretch.Uniform });
+            panel.Children.Add(new TextBlock { Text = bitmap == null ? "无法预览此图片，可单击用默认应用打开" : entry.DisplayName, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0), MaxWidth = 360 });
+            tip.Content = panel;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { DiagnosticLog.Error("image-hover-preview", ex); }
     }
 }

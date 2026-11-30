@@ -25,12 +25,50 @@ internal static class FilePreviewVerification
             "Text preview preserves Unicode and bounds the displayed text");
         check(FilePreviewReader.Kind("SAMPLE.PDF") == PreviewKind.Pdf && FilePreviewReader.Kind("run.exe") == PreviewKind.Unsupported,
             "Preview routes PDF and unsupported file types without launching them");
+        check(FilePreviewReader.IsExecutableScript("deploy.bat") && FilePreviewReader.IsExecutableScript("setup.CMD") &&
+              FilePreviewReader.IsExecutableScript("script.ps1") && !FilePreviewReader.IsExecutableScript("notes.txt"),
+            "Preview identifies executable scripts to prevent accidental shell execution");
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         bool stopped = false;
         try { await FilePreviewReader.ReadTextAsync(sample, cancelled.Token); }
         catch (OperationCanceledException) { stopped = true; }
         check(stopped, "Closing a preview cancels a pending text read");
+
+        // Legacy Chinese text is still common in logs and CSV exports; strict
+        // UTF-8 used to fail closed with "encoding unrecognised" instead of
+        // showing the file, so the fallback must decode and label the code page.
+        check(preview.EncodingLabel == null, "UTF-8 text is previewed without an encoding label");
+        string legacyPath = Path.Combine(directory, "preview-gb18030.txt");
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        await File.WriteAllBytesAsync(legacyPath, Encoding.GetEncoding(54936).GetBytes("旧版日志\n温度 62 度\n"));
+        var legacy = await FilePreviewReader.ReadTextAsync(legacyPath, CancellationToken.None);
+        check(legacy.Text.StartsWith("旧版日志") && legacy.EncodingLabel == "GB18030" && !legacy.Truncated,
+            "Non-UTF-8 Chinese text falls back to GB18030 and reports the encoding used");
+
+        string binaryPath = Path.Combine(directory, "preview-binary.txt");
+        await File.WriteAllBytesAsync(binaryPath, new byte[] { 0x41, 0x00, 0x42, 0x00 });
+        bool binaryRejected = false;
+        try { await FilePreviewReader.ReadTextAsync(binaryPath, CancellationToken.None); }
+        catch (InvalidDataException) { binaryRejected = true; }
+        check(binaryRejected, "Binary content is still rejected after the encoding fallbacks");
+
+        // A zero-pixel frame or a not-yet-measured viewport must not produce NaN
+        // sizes, and the snap must keep a resizing window from jittering.
+        check(FilePreviewWindow.FitSize(0, 100, 800, 600, 1, 1, 1, false) is null &&
+              FilePreviewWindow.FitSize(100, 100, double.NaN, 600, 1, 1, 1, false) is null &&
+              FilePreviewWindow.FitSize(100, 100, 800, 600, 0, 1, 1, false) is null &&
+              FilePreviewWindow.FitSize(100, 100, 800, 600, 1, 1, 0, false) is null,
+            "Image fitting refuses degenerate pixel sizes, viewports and scales");
+        check(FilePreviewWindow.FitSize(400, 200, 800, 600, 1, 1, 1, false) is { } fitted &&
+              fitted.Width == 799 && fitted.Height == 399.5 &&
+              FilePreviewWindow.FitSize(400, 200, 800, 600, 2, 2, 1, true) is { } actual &&
+              actual.Width == 200 && actual.Height == 100,
+            "Image fitting bounds to the viewport, snaps to half pixels and honours actual pixels");
+        check(FilePreviewWindow.IsRecoverablePageFailure(new InvalidDataException("bad page"), false) &&
+              !FilePreviewWindow.IsRecoverablePageFailure(new InvalidDataException("bad page"), true) &&
+              !FilePreviewWindow.IsRecoverablePageFailure(new OutOfMemoryException(), false),
+            "A damaged PDF page is recoverable but cancellation and OOM are not");
 
         string pdfPath = Path.Combine(directory, "preview-pages.pdf");
         WriteTwoPagePdf(pdfPath);

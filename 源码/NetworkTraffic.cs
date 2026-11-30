@@ -9,9 +9,12 @@ namespace FileDockDemo;
 internal static class NetworkTraffic
 {
     internal readonly record struct Counter(string Id, string Name, long Received, long Sent);
-    internal static IEnumerable<Counter> Read()
+    internal static List<Counter> Read()
     {
-        if (GetIfTable2(out var table) != 0) yield break;
+        var counters = new List<Counter>();
+        if (GetIfTable2(out var table) != 0) return counters;
+        // 先收集到托管列表再释放：迭代器里的 yield 会让 FreeMibTable 一直推迟到调用方
+        // 结束枚举（提前 break 时甚至要等 GC），原生表会长期驻留。
         try
         {
             int count = Marshal.ReadInt32(table), size = Marshal.SizeOf<InterfaceRow>();
@@ -21,10 +24,11 @@ internal static class NetworkTraffic
                 var row = Marshal.PtrToStructure<InterfaceRow>(IntPtr.Add(table, 8 + i * size));
                 if (!IsPhysicalTrafficInterface(row.Flags, row.Type, row.OperStatus)) continue;
                 if (row.InOctets > long.MaxValue || row.OutOctets > long.MaxValue) continue;
-                yield return new Counter(row.Guid.ToString(), row.Alias, (long)row.InOctets, (long)row.OutOctets);
+                counters.Add(new Counter(row.Guid.ToString(), row.Alias, (long)row.InOctets, (long)row.OutOctets));
             }
         }
         finally { FreeMibTable(table); }
+        return counters;
     }
     internal static bool IsPhysicalTrafficInterface(byte flags, uint type, uint status) =>
         (flags & 1) != 0 && (flags & 2) == 0 && type is 6 or 71 && status == 1;

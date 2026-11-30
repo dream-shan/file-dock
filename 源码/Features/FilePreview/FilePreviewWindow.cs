@@ -26,6 +26,7 @@ internal sealed partial class FilePreviewWindow : Window
         HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
     };
     private readonly Image _image = new() { Stretch = Stretch.Uniform };
+    private readonly Button _openButton;
     private readonly SemaphoreSlim _loadGate = new(1);
     private PreviewPdfDocument? _pdf;
     private CancellationTokenSource? _request;
@@ -50,13 +51,21 @@ internal sealed partial class FilePreviewWindow : Window
         DockPanel.SetDock(_fileNavigation, Dock.Top);
         layout.Children.Add(_fileNavigation);
         var footer = new DockPanel { LastChildFill = false };
-        var open = Ui.Button("打开文件", () =>
+        _openButton = Ui.Button("打开文件", () =>
         {
-            try { FileService.Open(_path); }
+            try
+            {
+                if (FilePreviewReader.IsExecutableScript(_path))
+                {
+                    FileService.Reveal(_path);
+                    _status.Text = "脚本文件不直接执行 · 已在资源管理器中定位";
+                }
+                else FileService.Open(_path);
+            }
             catch (Exception ex) { _status.Text = "打开失败 · " + ex.Message; }
         });
-        DockPanel.SetDock(open, Dock.Right);
-        footer.Children.Add(open);
+        DockPanel.SetDock(_openButton, Dock.Right);
+        footer.Children.Add(_openButton);
         footer.Children.Add(_controls);
         DockPanel.SetDock(footer, Dock.Bottom);
         layout.Children.Add(footer);
@@ -74,7 +83,9 @@ internal sealed partial class FilePreviewWindow : Window
             if (_loadGate.Wait(0))
             {
                 try { ReleasePdf(); }
-                finally { _loadGate.Release(); }
+                finally { try { _loadGate.Release(); } catch (ObjectDisposedException) { } }
+                // 没有进行中的加载时才释放信号量，仍在收尾的加载继续沿用原实例。
+                try { _loadGate.Dispose(); } catch (ObjectDisposedException) { }
             }
             _image.Source = null;
             _content.Content = null;
@@ -92,6 +103,7 @@ internal sealed partial class FilePreviewWindow : Window
         _zoom = 1;
         _actualPixels = false;
         Title = Path.GetFileName(path) + " · 文件预览";
+        _openButton.Content = FilePreviewReader.IsExecutableScript(path) ? "定位文件" : "打开文件";
         return LoadAsync(openFile: true);
     }
 
@@ -129,6 +141,10 @@ internal sealed partial class FilePreviewWindow : Window
                 case PreviewKind.Text:
                     var text = await FilePreviewReader.ReadTextAsync(path, token);
                     token.ThrowIfCancellationRequested();
+                    // Legacy files are still common, so say which code page was
+                    // used rather than letting the reader wonder about the glyphs.
+                    string textMetadata = text.EncodingLabel == null ? metadata : metadata + " · " + text.EncodingLabel;
+                    _status.Text = textMetadata;
                     string extension = Path.GetExtension(path).ToLowerInvariant();
                     if (extension is ".md" or ".markdown")
                     {
@@ -137,7 +153,7 @@ internal sealed partial class FilePreviewWindow : Window
                         ShowMarkdown(text.Text, markdown);
                     }
                     else ShowText(text.Text, extension == ".txt");
-                    if (text.Truncated) _status.Text = metadata + " · 已显示开头 64 K 字符";
+                    if (text.Truncated) _status.Text = textMetadata + " · 已显示开头 64 K 字符";
                     break;
                 case PreviewKind.Image:
                     var bitmap = await ImageLoader.LoadAsync(path, true, token, 2560, 2560, originalPixels: _actualPixels);
@@ -157,9 +173,25 @@ internal sealed partial class FilePreviewWindow : Window
                     _pdf ??= await Task.Run(() => PreviewPdfDocument.OpenAsync(path, token), token);
                     var document = _pdf.Document;
                     if (page >= document.PageCount) throw new InvalidDataException("页面已不存在，请重新打开文件。");
-                    var pageImage = await Task.Run(() => FilePreviewReader.RenderPageAsync(document, page, token), token);
-                    token.ThrowIfCancellationRequested();
                     _pages = document.PageCount;
+                    BitmapSource pageImage;
+                    try
+                    {
+                        pageImage = await Task.Run(() => FilePreviewReader.RenderPageAsync(document, page, token), token);
+                    }
+                    catch (Exception error) when (IsRecoverablePageFailure(error, token.IsCancellationRequested))
+                    {
+                        // A single damaged page must not tear down the document:
+                        // keep it open so paging away from the broken sheet (or to
+                        // another file and back) still works.
+                        token.ThrowIfCancellationRequested();
+                        _image.Source = null;
+                        AddPageControls(page);
+                        _content.Content = Ui.Text($"第 {page + 1} 页无法渲染 · {error.Message}\n可翻到其它页面，或用默认应用打开。");
+                        _status.Text = $"{metadata} · 第 {page + 1} / {_pages} 页 · 渲染失败";
+                        break;
+                    }
+                    token.ThrowIfCancellationRequested();
                     AddPageControls(page);
                     ShowBitmap(pageImage);
                     _status.Text = $"{metadata} · 第 {page + 1} / {_pages} 页";
@@ -181,8 +213,8 @@ internal sealed partial class FilePreviewWindow : Window
         {
             if (entered)
             {
-                try { if (_closed || token.IsCancellationRequested) ReleasePdf(); }
-                finally { _loadGate.Release(); }
+                try { if (_closed || (token.IsCancellationRequested && openFile)) ReleasePdf(); }
+                finally { try { _loadGate.Release(); } catch (ObjectDisposedException) { } }
             }
             if (ReferenceEquals(_request, request)) _request = null;
             request.Dispose();
@@ -241,10 +273,47 @@ internal sealed partial class FilePreviewWindow : Window
 
     private void FitImage(DpiScale? newDpi = null)
     {
-        if (_image.Source is not BitmapSource bitmap || _scroller.ActualWidth < 2 || _scroller.ActualHeight < 2) return;
-        double fit = Math.Min((_scroller.ActualWidth - 1) / bitmap.PixelWidth, (_scroller.ActualHeight - 1) / bitmap.PixelHeight);
+        if (_image.Source is not BitmapSource bitmap) return;
         var dpi = newDpi ?? VisualTreeHelper.GetDpi(_image);
-        _image.Width = bitmap.PixelWidth * (_actualPixels ? 1 / dpi.DpiScaleX : fit) * _zoom;
-        _image.Height = bitmap.PixelHeight * (_actualPixels ? 1 / dpi.DpiScaleY : fit) * _zoom;
+        if (FitSize(bitmap.PixelWidth, bitmap.PixelHeight, _scroller.ActualWidth, _scroller.ActualHeight,
+            dpi.DpiScaleX, dpi.DpiScaleY, _zoom, _actualPixels) is not { } size) return;
+        // SizeChanged fires on every mouse move while an edge is dragged. Snapping
+        // to half a device-independent pixel and ignoring sub-threshold changes
+        // stops the image from flickering around the point where the fit flips
+        // between width-limited and height-limited. Actual-size mode must stay
+        // exact, because one source pixel has to map to one screen pixel.
+        double tolerance = _actualPixels ? 0 : 0.5;
+        if (Math.Abs(size.Width - _image.Width) <= tolerance && Math.Abs(size.Height - _image.Height) <= tolerance) return;
+        _image.Width = size.Width;
+        _image.Height = size.Height;
     }
+
+    // Pure sizing decision, so the degenerate cases can be asserted directly.
+    // A zero-sized or not-yet-decoded frame would otherwise divide by zero and
+    // poison Width/Height with NaN, which then sticks for every later resize.
+    internal static (double Width, double Height)? FitSize(
+        int pixelWidth, int pixelHeight, double viewportWidth, double viewportHeight,
+        double scaleX, double scaleY, double zoom, bool actualPixels)
+    {
+        if (pixelWidth <= 0 || pixelHeight <= 0) return null;
+        if (!double.IsFinite(viewportWidth) || !double.IsFinite(viewportHeight) ||
+            viewportWidth < 2 || viewportHeight < 2) return null;
+        if (!double.IsFinite(scaleX) || !double.IsFinite(scaleY) || scaleX <= 0 || scaleY <= 0) return null;
+        if (!double.IsFinite(zoom) || zoom <= 0) return null;
+        double fit = Math.Min((viewportWidth - 1) / pixelWidth, (viewportHeight - 1) / pixelHeight);
+        if (!double.IsFinite(fit) || fit <= 0) fit = 1;
+        double width = pixelWidth * (actualPixels ? 1 / scaleX : fit) * zoom;
+        double height = pixelHeight * (actualPixels ? 1 / scaleY : fit) * zoom;
+        if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0) return null;
+        // Actual-size mode is the one place a source pixel must map exactly to a
+        // screen pixel, so it is exempt from the anti-jitter snap.
+        return actualPixels ? (width, height) : (SnapToHalfPixel(width), SnapToHalfPixel(height));
+    }
+
+    // One damaged sheet must not tear down the document, but cancellation and
+    // genuine memory pressure must still propagate to the caller.
+    internal static bool IsRecoverablePageFailure(Exception error, bool cancelled) =>
+        !cancelled && error is not OutOfMemoryException;
+
+    private static double SnapToHalfPixel(double value) => Math.Round(value * 2, MidpointRounding.AwayFromZero) / 2;
 }

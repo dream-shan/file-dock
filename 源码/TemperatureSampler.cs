@@ -18,7 +18,7 @@ internal sealed class TemperatureSampler : IDisposable
     private Task? _worker;
     private bool _active, _disposed;
     private int _generation, _failures;
-    private long _nextAttempt, _sampledAt;
+    private long _nextAttempt, _sampledAt, _inactiveAt;
     private double? _value;
     private string _status = "温度采样已暂停";
 
@@ -42,6 +42,13 @@ internal sealed class TemperatureSampler : IDisposable
             ++_generation;
             _value = null;
             _status = active ? "正在读取 CPU 温度…" : "温度采样已暂停";
+            // 隐藏一段时间后重新展开时，不应继续沿用旧的 30 秒失败退避；但快速收起再展开
+            // 视为同一次会话，保留退避节奏，避免抖动式重试。最短重试间隔即判定阈值。
+            if (active)
+            {
+                if (_milliseconds() - _inactiveAt >= RetryMilliseconds[0]) { _failures = 0; _nextAttempt = 0; }
+            }
+            else _inactiveAt = _milliseconds();
             cancel = _request;
             // Keep the worker slot until cancellation finishes. Rapid hide/show
             // must not overlap a previous request, even if it ignores cancellation.

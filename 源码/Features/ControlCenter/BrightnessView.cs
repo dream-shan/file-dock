@@ -23,6 +23,7 @@ internal sealed class BrightnessView:IDisposable
     private readonly BrightnessRow _main;
     private readonly DispatcherTimer _timer=new(){Interval=TimeSpan.FromMilliseconds(120)};
     private readonly Dictionary<BrightnessTarget,int> _pending=new();
+    private readonly Dictionary<BrightnessTarget,(int Value,long Until)> _inflight=new();
     private string? _preferred,_saveError;
     private bool _updating,_saving,_disposed;
     internal FrameworkElement Home=>_homeCard;
@@ -31,7 +32,7 @@ internal sealed class BrightnessView:IDisposable
     internal BrightnessView(BrightnessController controller,string? preferred,Func<string?,Task<bool>> save)
     {
         _controller=controller;_preferred=preferred;_save=save;
-        _main=new("亮度",Queue,Flush,target=>_pending.ContainsKey(target));
+        _main=new("亮度",Queue,Flush,IsPending);
         var header=new DockPanel{Margin=new Thickness(0,0,0,4)};var details=Ui.Button("显示器 ›",()=>DetailsRequested?.Invoke());details.SetResourceReference(FrameworkElement.StyleProperty,"QuietButton");details.SetResourceReference(Control.ForegroundProperty,"Accent");details.FontSize=11.5;details.Padding=new Thickness(6,2,6,2);details.Margin=new Thickness(0);details.MinHeight=24;DockPanel.SetDock(details,Dock.Right);header.Children.Add(details);var heading=Ui.Text("亮度",12.5);heading.FontWeight=FontWeights.SemiBold;heading.Margin=new Thickness(0);heading.VerticalAlignment=VerticalAlignment.Center;header.Children.Add(heading);
         _home.Children.Add(header);_home.Children.Add(_main);
         _homeCard=new Border{Child=_home,CornerRadius=new CornerRadius(14),BorderThickness=new Thickness(1),Padding=new Thickness(11,8,11,9),Margin=new Thickness(0,0,0,8)};
@@ -47,13 +48,22 @@ internal sealed class BrightnessView:IDisposable
         };
         _timer.Tick+=(_,_)=>Flush();_controller.Changed+=Render;Render(_controller.Current);
     }
-    private void Queue(BrightnessTarget target,int percent){_pending[target]=percent;_timer.Stop();_timer.Start();}
-    internal void Flush(){_timer.Stop();foreach(var pair in _pending)_controller.SetBrightness(pair.Key,pair.Value);_pending.Clear();}
-    internal void Cancel(){_timer.Stop();_pending.Clear();}
+    private bool IsPending(BrightnessTarget target) =>
+        _pending.ContainsKey(target) || (_inflight.TryGetValue(target, out var state) && Environment.TickCount64 < state.Until);
+    private void Queue(BrightnessTarget target,int percent){_pending[target]=percent;_inflight.Remove(target);_timer.Stop();_timer.Start();}
+    internal void Flush(){_timer.Stop();long until=Environment.TickCount64+600;foreach(var pair in _pending){_inflight[pair.Key]=(pair.Value,until);_controller.SetBrightness(pair.Key,pair.Value);}_pending.Clear();}
+    internal void Cancel(){_timer.Stop();_pending.Clear();_inflight.Clear();}
     private void Render(BrightnessSnapshot snapshot)
     {
         if(_disposed)return;
+        long now=Environment.TickCount64;
         foreach(var target in _pending.Keys.Where(t=>!snapshot.Devices.Any(d=>d.Target==t&&d.Percent.HasValue)).ToArray())_pending.Remove(target);
+        foreach(var pair in _inflight.ToArray())
+        {
+            var device=snapshot.Devices.FirstOrDefault(d=>d.Target==pair.Key);
+            if(now>=pair.Value.Until||snapshot.Error!=null||device==null||!device.Percent.HasValue||device.Percent.Value==pair.Value.Value)
+                _inflight.Remove(pair.Key);
+        }
         var selected=snapshot.Devices.FirstOrDefault(d=>d.Id==_preferred)??snapshot.Devices.FirstOrDefault(d=>d.Primary)??snapshot.Devices.FirstOrDefault();
         _main.Bind(selected);_message.Text=_saveError??snapshot.Error??"外接屏需要支持并开启 DDC/CI；切回页面或点击刷新可重新读取。";
         _updating=true;
@@ -62,7 +72,7 @@ internal sealed class BrightnessView:IDisposable
         foreach(var id in _screens.Keys.Where(id=>!ids.Contains(id)).ToArray()){_rows.Children.Remove(_screens[id]);_screens.Remove(id);}
         foreach(var device in snapshot.Devices)
         {
-            if(!_screens.TryGetValue(device.Id,out var row)){row=new("屏幕亮度",Queue,Flush,t=>_pending.ContainsKey(t),true);_screens.Add(device.Id,row);_rows.Children.Add(row);}
+            if(!_screens.TryGetValue(device.Id,out var row)){row=new("屏幕亮度",Queue,Flush,IsPending,true);_screens.Add(device.Id,row);_rows.Children.Add(row);}
             row.Bind(device);
         }
     }
@@ -91,7 +101,9 @@ internal sealed class BrightnessRow:StackPanel
         if(showError){_error.SetResourceReference(TextBlock.ForegroundProperty,"Muted");Children.Add(_error);}
         AutomationProperties.SetName(_slider,name+"百分比");
         void Begin(){_cancelledGesture=false;_gestureTarget=_device?.Target;}
-        void Finish(){_gestureTarget=null;if(!_cancelledGesture)flush();}
+        // Clearing _cancelledGesture here is what re-arms the slider: without it a
+        // device switch during a drag left the row reverting every later change.
+        void Finish(){_gestureTarget=null;bool cancelled=_cancelledGesture;_cancelledGesture=false;if(!cancelled)flush();}
         _slider.PreviewMouseLeftButtonDown+=(_,_)=>Begin();_slider.PreviewKeyDown+=(_,_)=>Begin();
         _slider.AddHandler(Thumb.DragStartedEvent,new DragStartedEventHandler((_,_)=>Begin()));
         _slider.ValueChanged+=(_,_)=>{

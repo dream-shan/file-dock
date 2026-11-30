@@ -18,7 +18,7 @@ public partial class MainWindow
     private List<EntryView> _folderEntries = new();
     private CancellationTokenSource? _folderCancellation;
     private int _folderRequestVersion, _openRequestVersion;
-    private bool _folderLoading, _folderFailed;
+    private bool _folderLoading, _folderFailed, _updatingNavigation;
     private string _homeSearch = "";
 
     private void InitializeFolderBrowser()
@@ -31,7 +31,7 @@ public partial class MainWindow
         {
             if (CurrentFolderPath != null) await NavigateToFolderAsync(CurrentFolderPath, false, true);
         };
-        FolderFilterComboBox.SelectionChanged += (_, _) => ApplyFolderFilters();
+        FolderFilterComboBox.SelectionChanged += (_, _) => { _keepFolderResultsDuringRefresh = false; ApplyFolderFilters(); };
         FolderList.ContextMenu = new ContextMenu();
         FolderList.ContextMenuOpening += Items_ContextMenuOpening;
     }
@@ -42,7 +42,10 @@ public partial class MainWindow
         try { fullPath = Path.GetFullPath(path); }
         catch (Exception ex) { SetStatus("无法浏览此路径：" + ex.Message, true); return; }
         SelectPage("Files");
-        StopFolderWatcher();
+        bool sameFolder = CurrentFolderPath != null && FileService.NormalizeKey(CurrentFolderPath) == FileService.NormalizeKey(fullPath);
+        // 同一目录刷新（F5 / 刷新按钮）保留现有 watcher，避免重建造成事件空档；
+        // 仅切换目录时才彻底停用监视。
+        if (sameFolder) StopLiveRefresh(); else StopFolderWatcher();
         ClearFileSelection();
         ++_openRequestVersion;
         CancelFolderLoad();
@@ -69,7 +72,10 @@ public partial class MainWindow
         FolderUpButton.Visibility = CanGoUp ? Visibility.Visible : Visibility.Collapsed;
         FolderRefreshButton.IsEnabled = false;
         BuildBreadcrumbs(fullPath);
-        if (!preserveSearch) { SearchBox.Clear(); FolderFilterComboBox.SelectedIndex = 0; }
+        // 清空搜索框与筛选下拉会各自触发一次筛选，导航过程中统一抑制，只在前后各应用一次。
+        _updatingNavigation = true;
+        try { if (!preserveSearch) { SearchBox.Clear(); FolderFilterComboBox.SelectedIndex = 0; } }
+        finally { _updatingNavigation = false; }
         UpdateFolderWatcher();
         ApplyFolderFilters();
         SetStatus("正在读取文件夹内容…");
@@ -109,12 +115,22 @@ public partial class MainWindow
 
     private void ApplyFolderFilters()
     {
+        if (_updatingNavigation) return;
         if (CurrentFolderPath == null || FolderList == null) return;
         string query = SearchBox.Text.Trim();
         string filter = (FolderFilterComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "全部";
         if (query.Length > 0 && !_folderLoading && !_folderFailed)
         {
-            StartRecursiveFolderSearch(query);
+            // A complete, non-truncated All-kind result set can be filtered in place
+            // synchronously. Otherwise push the selected type chip down into the scan so
+            // pre-selected or truncated filters never exhaust the 1000-row budget on
+            // unrelated file kinds.
+            bool hasCompleteAll = _recursiveSearchRoot == CurrentFolderPath &&
+                                  _recursiveSearchQuery == query &&
+                                  _recursiveSearchKind == FolderSearchKind.All &&
+                                  !_recursiveSearchPending &&
+                                  !_recursiveSearchTruncated;
+            StartRecursiveFolderSearch(query, hasCompleteAll ? null : filter);
             ShowRecursiveFolderSearch(filter);
             return;
         }

@@ -376,7 +376,9 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
             else
             {
                 entry.Id = current.Id;
-                candidate.Manual[candidate.Manual.FindIndex(item => item.Id == current.Id)] = entry;
+                int manualIndex = candidate.Manual.FindIndex(item => item.Id == current.Id);
+                if (manualIndex < 0) candidate.Manual.Add(entry);
+                else candidate.Manual[manualIndex] = entry;
             }
             await SaveGroup(candidate, current?.Mapping != null && binding == null ? "登记已保存，映射已清除。" : "登记已保存。", ShowCatalogAndFocus);
         }));
@@ -543,8 +545,21 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
             _body.Children.Add(Ui.Button("保存映射", async () => {
                 if (!mapping.TryRead(out var binding, out var invalid)) { ShowValidation(invalid); return; }
                 var candidate = group.Copy();
-                var target = source == group.MenuSource ? candidate.MenuSource! : candidate.Sources[group.Sources.IndexOf(source)];
-                target.Rules[source.Rules.IndexOf(rule)].Mapping = binding;
+                AppShortcutSource? target;
+                if (source == group.MenuSource) target = candidate.MenuSource;
+                else
+                {
+                    int sourceIndex = group.Sources.IndexOf(source);
+                    target = sourceIndex >= 0 && sourceIndex < candidate.Sources.Count ? candidate.Sources[sourceIndex] : null;
+                }
+                int ruleIndex = source.Rules.IndexOf(rule);
+                if (target == null || ruleIndex < 0 || ruleIndex >= target.Rules.Count)
+                {
+                    SetStatus("目标规则已变更，请重新打开后再试。");
+                    ShowCatalogAndFocus();
+                    return;
+                }
+                target.Rules[ruleIndex].Mapping = binding;
                 await SaveGroup(candidate, "映射已保存。", ShowCatalogAndFocus);
             }));
         }
@@ -714,6 +729,13 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
     }
 
     private static Button CompactButton(string title, Action handler)
+    {
+        var button = Ui.Button(title, handler);
+        button.Margin = new Thickness(0,4,6,0);
+        return button;
+    }
+
+    private static Button CompactButton(string title, Func<Task> handler)
     {
         var button = Ui.Button(title, handler);
         button.Margin = new Thickness(0,4,6,0);

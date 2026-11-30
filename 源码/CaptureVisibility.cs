@@ -28,7 +28,7 @@ internal static partial class NativeMethods
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr GetModuleHandle(string? name);
     [DllImport("dwmapi.dll")] internal static extern int DwmFlush();
 
-    internal static bool IsCaptureShortcut(int key,out uint modifiers)
+    internal static bool IsCaptureShortcut(int key, bool allowBareF1, out uint modifiers)
     {
         // Read only modifiers, whose earlier events have already updated the
         // asynchronous state. The current key comes from the hook payload.
@@ -40,7 +40,7 @@ internal static partial class NativeMethods
         bool ctrl = GetAsyncKeyState(0x11) < 0;
         modifiers=(win?8u:0)|(shift?4u:0)|(ctrl?2u:0)|(alt?1u:0);
         return key == 0x2C || (key == 0x53 && win && shift)
-            || (key == 0x70 && !win && !alt && !shift); // Snipaste F1 / Ctrl+F1.
+            || (key == 0x70 && !win && !alt && !shift && (allowBareF1 || ctrl)); // Snipaste F1 / Ctrl+F1.
     }
 
     internal static bool IsCaptureSurface(IntPtr window)
@@ -75,9 +75,38 @@ public partial class MainWindow
     private IntPtr _captureKeyHook;
     private NativeMethods.CaptureKeyCallback? _captureKeyCallback;
     private long _capturePendingUntil;
+    private long _snipasteCheckedAt;
+    private int _snipasteChecking;
+    private volatile bool _snipasteRunning;
+
+    // Plain F1 only belongs to Snipaste. Probe process existence off the hook thread
+    // so WH_KEYBOARD_LL never blocks on Process.GetProcessesByName.
+    private void QueueSnipasteCheck()
+    {
+        long now = Environment.TickCount64;
+        if (now - System.Threading.Volatile.Read(ref _snipasteCheckedAt) < 5000) return;
+        if (System.Threading.Interlocked.Exchange(ref _snipasteChecking, 1) != 0) return;
+        System.Threading.Volatile.Write(ref _snipasteCheckedAt, now);
+        System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                var running = Process.GetProcessesByName("Snipaste");
+                try { _snipasteRunning = running.Length > 0; }
+                finally { foreach (var process in running) process.Dispose(); }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception
+                or NotSupportedException) { _snipasteRunning = false; }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _snipasteChecking, 0);
+            }
+        });
+    }
 
     private void WatchCaptureWindows()
     {
+        QueueSnipasteCheck();
         _captureRecovery = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(250) };
         _captureRecovery.Tick += (_, _) => UpdateCaptureVisibility();
         _captureKeyCallback = (code, message, data) =>
@@ -87,17 +116,39 @@ public partial class MainWindow
                 !AppMappingRuntime.IsMappingInput(data))
             {
                 int key = Marshal.ReadInt32(data);
-                if (key == 0x1B) CancelCaptureShortcutPending();
-                else if (NativeMethods.IsCaptureShortcut(key,out uint modifiers) &&
-                    ActiveModuleDialog is not ShortcutSettingsView { Recording: true } &&
-                    _shortcuts?.MatchesRegistered(ShortcutCatalog.Screenshot,modifiers,key)!=true &&
-                    !(IsActive && MatchesFilePreviewShortcut(modifiers,key) && FocusedPreviewFile()!=null))
-                    BeginCaptureShortcut();
+                if (key == 0x1B)
+                {
+                    if (_capturePendingUntil > 0 || _captureActive)
+                        Dispatcher.BeginInvoke(CancelCaptureShortcutPending, DispatcherPriority.Send);
+                }
+                else if (key is 0x2C or 0x53 or 0x70)
+                {
+                    bool allowBareF1 = false;
+                    if (key == 0x70)
+                    {
+                        allowBareF1 = _snipasteRunning;
+                        QueueSnipasteCheck();
+                    }
+                    if (NativeMethods.IsCaptureShortcut(key, allowBareF1, out uint modifiers) &&
+                        ActiveModuleDialog is not ShortcutSettingsView { Recording: true } &&
+                        _shortcuts?.MatchesRegistered(ShortcutCatalog.Screenshot, modifiers, key) != true &&
+                        !(IsActive && MatchesFilePreviewShortcut(modifiers, key) && FocusedPreviewFile() != null))
+                    {
+                        // Hiding the dock is WPF work; doing it here would risk the OS
+                        // silently unhooking us after LowLevelHooksTimeout. BeginCaptureShortcut
+                        // runs at DispatcherPriority.Send and hides the dock itself.
+                        Dispatcher.BeginInvoke(BeginCaptureShortcut, DispatcherPriority.Send);
+                    }
+                }
             }
             return NativeMethods.CallNextHookEx(_captureKeyHook, code, message, data);
         };
         _captureKeyHook = NativeMethods.SetWindowsHookEx(13, _captureKeyCallback, NativeMethods.GetModuleHandle(null), 0);
         if (_captureKeyHook == IntPtr.Zero) SetStatus("键盘监听未启动，本次运行的前台映射不可用。使用外部截图工具前请先收起文件坞。", true);
+
+        // The low-level hook must answer mapping lookups from cache, so the foreground
+        // executable is resolved from the existing EVENT_SYSTEM_FOREGROUND callback
+        // (see PrewarmMappingForeground), where a slow process query cannot unhook us.
         _captureCallback = (_, eventType, window, objectId, childId, _, _) =>
         {
             if (objectId != 0 || childId != 0 || window == IntPtr.Zero) return;
@@ -113,6 +164,16 @@ public partial class MainWindow
         };
         _captureHook = NativeMethods.SetWinEventHook(0x8002, 0x8003, IntPtr.Zero, _captureCallback, 0, 0, 2);
     }
+
+    // Runs from the EVENT_SYSTEM_FOREGROUND callback on the UI thread. Resolving the
+    // executable here keeps the process query out of the low-level keyboard hook.
+    internal void PrewarmMappingForeground()
+    {
+        if (_quitting) return;
+        _appMappings.PrewarmForeground();
+        QueueSnipasteCheck();
+    }
+
     internal void BeginCaptureShortcut()
     {
         if (_ownScreenshotActive || _quitting || _dock == null || _captureActive) return;
@@ -122,9 +183,6 @@ public partial class MainWindow
         HoldCaptureInteraction();
         _dock.Hide();
         _captureRecovery?.Start();
-        // Finish hiding before passing the shortcut to the screenshot tool,
-        // which may snapshot the desktop before showing its selection window.
-        NativeMethods.DwmFlush();
     }
 
     internal bool UpdateCaptureVisibility()

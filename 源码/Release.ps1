@@ -9,7 +9,7 @@ try {
     $dirty = & git status --porcelain --untracked-files=normal
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Commit the intended source changes before packaging; checkout must be clean.' }
     & (Join-Path $PSScriptRoot 'Verify-Repository.ps1')
-    [xml]$project = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'FileDockDemo.csproj')
+    [xml]$project = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'FileDockDemo.csproj')
     $version = [string]$project.Project.PropertyGroup.Version
     if ([string]$project.Project.PropertyGroup.AssemblyName -ne 'FileDock') { throw 'Unexpected public executable name.' }
     $readme = [IO.File]::ReadAllText((Join-Path $repo 'README.md'))

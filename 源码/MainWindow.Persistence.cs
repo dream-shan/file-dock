@@ -46,6 +46,12 @@ public partial class MainWindow
         return await _saves.FlushAsync();
     }
 
+    private static async Task AwaitQuietlyAsync(Task task, string stage)
+    {
+        try { await task; }
+        catch (Exception ex) { DiagnosticLog.Error(stage, ex); }
+    }
+
     private async Task QuitAsync()
     {
         if(_exitSaving||_quitting)return;
@@ -53,7 +59,10 @@ public partial class MainWindow
         _exitSaving=true;bool enabled=IsEnabled;IsEnabled=false;_plannerModule.OnHidden();
         try
         {
-            await _pinOperations;await _catalogOperations;await _controlPreferenceSave;await Planner.WaitForIdleAsync();
+            await AwaitQuietlyAsync(_pinOperations, "exit-pin-operations");
+            await AwaitQuietlyAsync(_catalogOperations, "exit-catalog-operations");
+            await AwaitQuietlyAsync(_controlPreferenceSave, "exit-control-preference");
+            await AwaitQuietlyAsync(Planner.WaitForIdleAsync(), "exit-planner-idle");
             if(ActiveModuleDialog!=null){ActiveModuleDialog.RequestClose();if(ActiveModuleDialog!=null)return;}
             bool saved=await _saves.FlushForExitAsync(()=>MessageBox.Show(this,
                 "配置仍未保存。\n\n是：重试保存\n否：放弃尚未保存的设置并退出\n取消：返回程序", "文件坞",

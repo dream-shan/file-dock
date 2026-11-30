@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 
 namespace FileDockDemo;
@@ -8,9 +9,18 @@ internal static class ReleaseVerification
 {
     internal static void Run(MainWindow window, Action<bool, string> check)
     {
-        check(Path.GetFileName(Environment.ProcessPath) == "FileDock.exe" &&
-            typeof(App).Assembly.GetName().Name == "FileDock", "Candidate executable and assembly use the FileDock name");
-        check(typeof(App).Assembly.GetCustomAttribute<AssemblyProductAttribute>()?.Product == "文件坞 File Dock",
+        var productionAssembly = typeof(App).Assembly;
+        string? releaseExe = Environment.GetEnvironmentVariable("FILEDOCK_RELEASE_EXE");
+        bool validExecutableName = string.IsNullOrWhiteSpace(releaseExe)
+            ? productionAssembly.GetName().Name == "FileDock"
+            : Path.GetFileName(releaseExe) == "FileDock.exe" && File.Exists(releaseExe);
+        check(validExecutableName && productionAssembly.GetName().Name == "FileDock",
+            "Candidate executable and assembly use the FileDock name");
+        check(!productionAssembly.GetTypes().Any(t =>
+                t.Name.EndsWith("Verification", StringComparison.Ordinal) ||
+                t.Name.EndsWith("Regression", StringComparison.Ordinal)),
+            "Production FileDock assembly excludes all verification and regression types");
+        check(productionAssembly.GetCustomAttribute<AssemblyProductAttribute>()?.Product == "文件坞 File Dock",
             "Executable metadata identifies the public product");
         check(window.ReleaseBadge.Text == "RC" && App.VersionLabel.Contains("0.8.0-rc.37"),
             "Candidate badge identifies the actual release version");

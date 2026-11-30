@@ -24,9 +24,18 @@ public sealed class PerformanceCard : Border
         get=>_isAction;
         set { _isAction=value; Focusable=value; Cursor=value ? Cursors.Hand : null;
             _actionHintText.Visibility=value ? Visibility.Visible : Visibility.Collapsed;
-            if(value && Ring && _grid.RowDefinitions.Count==3) _grid.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
-            Grid.SetRow(_actionHintText,3); Grid.SetColumn(_actionHintText,1); if(value) Grid.SetRowSpan(_ring,4);
+            ApplyActionLayout();
         }
+    }
+    /// <summary>行数与跨行由 <see cref="Ring"/> 与 <see cref="IsAction"/> 共同决定，两个属性任意顺序设置都要得到同一布局。</summary>
+    private void ApplyActionLayout()
+    {
+        int rows=_grid.RowDefinitions.Count;
+        bool needsRow=_isAction && _ringMode;
+        if(needsRow && rows==3) _grid.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
+        else if(!needsRow && _ringMode && rows==4) _grid.RowDefinitions.RemoveAt(3);
+        Grid.SetRow(_actionHintText,3); Grid.SetColumn(_actionHintText,1);
+        if(_ringMode) Grid.SetRowSpan(_ring,_isAction ? 4 : 3);
     }
     internal void CancelPendingAction() => _actionMouseDown=false;
     protected override void OnMouseLeave(MouseEventArgs e) { base.OnMouseLeave(e); CancelPendingAction(); }
@@ -77,6 +86,7 @@ public sealed class PerformanceCard : Border
                 Grid.SetRowSpan(_ring,3); UpdateRingSize();
             }
             else { Padding = new Thickness(12, 6, 12, 6); _value.FontSize = 25; _grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(18) }); Trend = Trend; }
+            ApplyActionLayout();
         }
     }
     private void UpdateRingSize()
@@ -198,6 +208,9 @@ internal sealed class PerformanceRing : FrameworkElement
     internal void AbortOperation() { OperationActive=false;BeginAnimation(DisplayPercentProperty,null);DisplayPercent=Percent??0; }
     internal Brush Track = Brushes.LightGray;
     internal double? Percent { get; private set; }
+    private Pen? _trackPen, _accentPen;
+    private double _penThickness = -1;
+    private Brush? _penAccent, _penTrack;
     internal static double? Normalize(double? value) => value.HasValue && double.IsFinite(value.Value) ? Math.Clamp(value.Value,0,100) : null;
     internal void Set(double? value) { Percent=Normalize(value); if(!OperationActive)DisplayPercent=Percent??0; InvalidateVisual(); }
     protected override void OnRender(DrawingContext drawing)
@@ -207,10 +220,18 @@ internal sealed class PerformanceRing : FrameworkElement
         if(size < 8) return;
         double thickness=size*.145, radius=(size-thickness)/2;
         var center=new Point(ActualWidth/2,ActualHeight/2);
-        drawing.DrawEllipse(null,new Pen(Track,thickness),center,radius,radius);
+        // 圆环随读数每秒重绘，画笔按线宽与颜色缓存，避免持续分配。
+        if(_trackPen==null || _accentPen==null || _penThickness!=thickness || !ReferenceEquals(_penAccent,Accent) || !ReferenceEquals(_penTrack,Track))
+        {
+            _penThickness=thickness;_penAccent=Accent;_penTrack=Track;
+            // 与图表一致：只在画刷已冻结时才冻结画笔，避免冻结共享的强调色画刷。
+            var trackPen=new Pen(Track,thickness); if(Track.IsFrozen && trackPen.CanFreeze)trackPen.Freeze(); _trackPen=trackPen;
+            var accentPen=new Pen(Accent,thickness) { StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round }; if(Accent.IsFrozen && accentPen.CanFreeze)accentPen.Freeze(); _accentPen=accentPen;
+        }
+        drawing.DrawEllipse(null,_trackPen,center,radius,radius);
         double shown=DisplayPercent;
         if(shown<=0) return;
-        var pen=new Pen(Accent,thickness) { StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round };
+        var pen=_accentPen;
         if(shown >= 100) { drawing.DrawEllipse(null,pen,center,radius,radius); return; }
         double angle=shown*Math.PI/50;
         var geometry=new StreamGeometry();
@@ -230,13 +251,28 @@ internal sealed class PerformanceGraph : FrameworkElement
     private readonly Queue<double?> _values = new();
     private readonly ToolTip _hoverTip = new() { Placement = System.Windows.Controls.Primitives.PlacementMode.Mouse, Content = "正在读取…" };
     private int _hoverIndex = -1;
-    private Brush? _areaBrush, _areaAccent;
+    private Brush? _areaBrush, _areaAccent, _softTrack;
+    private Pen? _gridPen, _baselinePen, _linePen;
     internal string MetricLabel = "";
-    internal Brush Accent = Brushes.RoyalBlue;
-    internal Brush Track = new SolidColorBrush(Color.FromRgb(224, 231, 242));
+    private Brush _accent = Brushes.RoyalBlue, _track = new SolidColorBrush(Color.FromRgb(224, 231, 242));
+    internal Brush Accent { get => _accent; set { _accent = value; ResetRenderCache(); InvalidateVisual(); } }
+    internal Brush Track { get => _track; set { _track = value; ResetRenderCache(); InvalidateVisual(); } }
     private bool _trend;
     internal bool Trend { get => _trend; set { _trend = value; ToolTip = value ? _hoverTip : null; } }
     internal int HistoryCount => _values.Count;
+    /// <summary>主题或强调色变化后丢弃缓存的画笔/画刷，避免继续用旧颜色绘制。</summary>
+    private void ResetRenderCache() { _areaBrush = null; _areaAccent = null; _softTrack = null; _gridPen = null; _baselinePen = null; _linePen = null; }
+    /// <summary>
+    /// 冻结画笔会连带冻结它引用的画刷；强调色画刷由内存卡片共享并需要继续做颜色动画，
+    /// 因此只在画刷本身已冻结时才冻结画笔。
+    /// </summary>
+    private static Pen CreatePen(Brush brush, double thickness, bool round)
+    {
+        var pen = new Pen(brush, thickness);
+        if (round) { pen.StartLineCap = PenLineCap.Round; pen.EndLineCap = PenLineCap.Round; pen.LineJoin = PenLineJoin.Round; }
+        if (brush.IsFrozen && pen.CanFreeze) pen.Freeze();
+        return pen;
+    }
     internal PerformanceGraph()
     {
         ToolTipService.SetInitialShowDelay(this, 150);
@@ -284,11 +320,20 @@ internal sealed class PerformanceGraph : FrameworkElement
         }
         // The transparent surface also makes the entire chart available for hover.
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, ActualHeight));
-        var softTrack = background.Clone(); softTrack.Opacity *= .55; softTrack.Freeze();
-        var gridPen = new Pen(softTrack, .6) { DashStyle = new DashStyle(new[] { 2d, 4d }, 0) };
+        // 每秒重绘多次时不能反复分配画笔与虚线样式，按 Track/Accent 缓存并冻结。
+        if (_gridPen == null || _baselinePen == null || _softTrack == null)
+        {
+            var soft = background.Clone(); soft.Opacity *= .55; if (soft.CanFreeze) soft.Freeze(); _softTrack = soft;
+            // 先设置虚线样式再冻结，冻结后 Pen 上的属性就不可再写。
+            var gridPen = new Pen(_softTrack, .6) { DashStyle = new DashStyle(new[] { 2d, 4d }, 0) };
+            if (_softTrack.IsFrozen && gridPen.CanFreeze) gridPen.Freeze();
+            _gridPen = gridPen;
+            _baselinePen = CreatePen(_softTrack, .8, false);
+        }
+        var gridPenCached = _gridPen!;
         foreach (double percent in new[] { 25d, 50d, 75d })
-            drawing.DrawLine(gridPen, new Point(0, PlotY(percent, ActualHeight)), new Point(w, PlotY(percent, ActualHeight)));
-        drawing.DrawLine(new Pen(softTrack, .8), new Point(0, h + 3), new Point(w, h + 3));
+            drawing.DrawLine(gridPenCached, new Point(0, PlotY(percent, ActualHeight)), new Point(w, PlotY(percent, ActualHeight)));
+        drawing.DrawLine(_baselinePen!, new Point(0, h + 3), new Point(w, h + 3));
         if (!ReferenceEquals(_areaAccent, Accent))
         {
             _areaAccent = Accent;
@@ -296,12 +341,13 @@ internal sealed class PerformanceGraph : FrameworkElement
             {
                 var c = solid.Color;
                 var gradient = new LinearGradientBrush(Color.FromArgb(72, c.R, c.G, c.B), Color.FromArgb(4, c.R, c.G, c.B), 90);
-                gradient.Freeze();
+                if (gradient.CanFreeze) gradient.Freeze();
                 _areaBrush = gradient;
             }
-            else { _areaBrush = Accent.Clone(); _areaBrush.Opacity *= .16; _areaBrush.Freeze(); }
+            else { var brush = Accent.Clone(); brush.Opacity *= .16; if (brush.CanFreeze) brush.Freeze(); _areaBrush = brush; }
         }
-        var pen = new Pen(Accent, 2.2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round };
+        _linePen ??= CreatePen(Accent, 2.2, true);
+        var pen = _linePen;
         var segment = new List<Point>();
         void DrawSegment()
         {

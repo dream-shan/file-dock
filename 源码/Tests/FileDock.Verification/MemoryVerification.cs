@@ -35,12 +35,15 @@ internal static class MemoryVerification
             "Memory cleanup protects both foreground identities and File Dock itself");
         var real=MemoryTools.Read(); check(real.Total>0 && real.Used<=real.Total,"Memory-only native read returns valid physical capacity");
         string probeDir=Path.Combine(directory,"memory-probe"); Directory.CreateDirectory(probeDir);
-        using(var probe=Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute=false,CreateNoWindow=true,Arguments="--memory-trim-probe \""+probeDir+"\"" })!)
+        check(VerificationRunner.RunMemoryProbe(probeDir)!=0 && !File.Exists(Path.Combine(probeDir,"ready")),"Memory probe rejects directory paths without writing to disk");
+        string probeToken=Guid.NewGuid().ToString("N");
+        using var readyEvent=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,VerificationRunner.MemoryProbeEventPrefix+probeToken+".Ready");
+        using var stopEvent=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,VerificationRunner.MemoryProbeEventPrefix+probeToken+".Stop");
+        using(var probe=Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute=false,CreateNoWindow=true,Arguments="--memory-trim-probe "+probeToken })!)
         {
             try
             {
-                for(int i=0;i<100 && !File.Exists(Path.Combine(probeDir,"ready"));i++)await Task.Delay(50);
-                if(!File.Exists(Path.Combine(probeDir,"ready")))throw new InvalidOperationException("Memory fixture did not start");
+                if(!readyEvent.WaitOne(5000))throw new InvalidOperationException("Memory fixture did not start");
                 probe.Refresh();long before=probe.WorkingSet64;
                 bool trimmed=MemoryTools.TryTrim(probe.Id,0);probe.Refresh();long after=probe.WorkingSet64;
                 using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
@@ -49,7 +52,7 @@ internal static class MemoryVerification
                     elevated ? "Elevated isolated fixture is correctly excluded from working-set cleanup" : "Real working-set cleanup reduces the isolated fixture without terminating it");
                 check(!probe.HasExited && !MemoryTools.TryTrim(probe.Id,(uint)probe.Id),"Protected process is skipped while the fixture remains running");
             }
-            finally { File.WriteAllText(Path.Combine(probeDir,"stop"),"stop");if(!probe.WaitForExit(5000))probe.Kill(); }
+            finally { stopEvent.Set();if(!probe.WaitForExit(5000))probe.Kill(); }
         }
         await window.NavigateToFolderAsync(directory); window.EnableMemoryForVerification();window.CollapsePanel();
         int full=window.PerformanceSamples, memory=window.MemoryReadCount;

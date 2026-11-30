@@ -36,6 +36,7 @@ public partial class MainWindow
             list.PreviewMouseLeftButtonDown += Entries_MouseDown;
             list.PreviewMouseMove += Entries_MouseMove;
             list.PreviewMouseLeftButtonUp += Entries_MouseUp;
+            list.LostMouseCapture += Entries_LostMouseCapture;
         }
         QueryContinueDrag += Transfer_QueryContinueDrag;
     }
@@ -50,7 +51,12 @@ public partial class MainWindow
     {
         foreach (var entry in VisibleEntries()) entry.IsChosen = _selectedPaths.Contains(entry.Path);
         CopySelectionButton.Visibility=IsFilesPage && _selectedPaths.Count>0 ? Visibility.Visible : Visibility.Collapsed;
-        InteractionHint.Text = IsPlannerPage ? "一次性／重复 · 点击编辑" : !IsFilesPage ? "电脑状态 · 点击内存整理" : _selectedPaths.Count > 0 ? $"已选 {_selectedPaths.Count} 项 · Ctrl+C 复制" : "Ctrl 多选 · 拖出复制";
+        InteractionHint.Text = IsPlannerPage ? "一次性／重复 · 点击编辑"
+            : IsApplicationsPage ? "拖动调整顺序 · 右键管理"
+            : IsToolsPage ? "点击工具执行 · 右侧查看选项"
+            : IsControlPage ? "声音 · 亮度 · 电源 · 无线 · 硬件"
+            : !IsFilesPage ? "电脑状态 · 点击内存整理"
+            : _selectedPaths.Count > 0 ? $"已选 {_selectedPaths.Count} 项 · Ctrl+C 复制" : "Ctrl 多选 · 拖出复制";
     }
     private void ReconcileFileSelection()
     {
@@ -102,6 +108,10 @@ public partial class MainWindow
         var entry = _dragEntry; _dragEntry = null;
         ((ListBox)sender).ReleaseMouseCapture(); e.Handled = true;
         if (!_dragging && CompleteFileClick(entry)) OpenEntry(entry);
+    }
+    private void Entries_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_dragging) _dragEntry = null;
     }
     internal bool CompleteFileClick(EntryView entry)
     {
@@ -186,11 +196,14 @@ public partial class MainWindow
         string[] paths = SelectedPaths();
         if (paths.Length == 0) return;
         long selectionRevision = _selectionRevision;
-        _copyRequest?.Cancel(); _copyRequest?.Dispose();
+        // 只取消上一批：每个批次自行释放自己的 CTS，避免在上一批仍在使用令牌时将其释放。
+        try { _copyRequest?.Cancel(); }
+        catch (ObjectDisposedException) { }
         var request = _copyRequest = new CancellationTokenSource();
         _copySelectionRevision = selectionRevision;
         var token = request.Token;
-        bool singleImage = paths.Length == 1 && VisibleEntries().Any(e => string.Equals(e.Path, paths[0], StringComparison.OrdinalIgnoreCase) && e.Kind == "图片");
+        bool singleImage = paths.Length == 1 && ImageFormats.IsBitmap(paths[0]) && VisibleEntries().Any(e => string.Equals(e.Path, paths[0], StringComparison.OrdinalIgnoreCase) && e.Kind == "图片");
+        MemoryStream? png = null;
         try
         {
             // File lists are always available. For one image add a native bitmap
@@ -199,7 +212,8 @@ public partial class MainWindow
             if (singleImage)
             {
                 (BitmapSource? Image, MemoryStream? Png) content;
-                await _clipboardWorker.WaitAsync(token);
+                try { await _clipboardWorker.WaitAsync(token); }
+                catch (ObjectDisposedException) { return; }
                 try
                 {
                     content = await Task.Run(() =>
@@ -207,18 +221,23 @@ public partial class MainWindow
                         var image = LoadClipboardImage(paths[0]);
                         if (image == null) return ((BitmapSource?)null, (MemoryStream?)null);
                         token.ThrowIfCancellationRequested();
-                        var png = new MemoryStream(); var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image)); encoder.Save(png); png.Position = 0;
-                        return ((BitmapSource?)image, (MemoryStream?)png);
+                        var stream = new MemoryStream(); var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image)); encoder.Save(stream); stream.Position = 0;
+                        return ((BitmapSource?)image, (MemoryStream?)stream);
                     }, token);
                 }
-                finally { _clipboardWorker.Release(); }
+                finally
+                {
+                    try { _clipboardWorker.Release(); }
+                    catch (ObjectDisposedException) { }
+                }
+                png = content.Png;
                 token.ThrowIfCancellationRequested();
                 if (content.Image != null)
                 {
                     data.SetImage(content.Image);
-                    data.SetData("PNG", content.Png!);
+                    data.SetData("PNG", png!);
                 }
-                else if (imageOnly) { SetStatus("此图片无法复制内容，可使用“复制文件”上传原文件。", true); return; }
+                else if (imageOnly) { png?.Dispose(); png = null; SetStatus("此图片无法复制内容，可使用“复制文件”上传原文件。", true); return; }
             }
             token.ThrowIfCancellationRequested();
             for (int retry = 0; ; retry++)
@@ -233,9 +252,17 @@ public partial class MainWindow
             SetStatus(imageOnly ? "已复制图片内容，可以粘贴到支持图片的页面。" : $"已复制 {paths.Length} 个文件，可在目标位置 Ctrl+V 粘贴。");
             CompleteFileTransfer(selectionRevision);
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { SetStatus("复制失败：" + ex.Message, true); }
-        finally { if (ReferenceEquals(_copyRequest, request)) _copySelectionRevision = null; }
+        catch (OperationCanceledException)
+        {
+            // 取消时显式释放已编码的大图 PNG，避免大缓冲区等待 GC。
+            png?.Dispose();
+        }
+        catch (Exception ex) { png?.Dispose(); SetStatus("复制失败：" + ex.Message, true); }
+        finally
+        {
+            if (ReferenceEquals(_copyRequest, request)) { _copyRequest = null; _copySelectionRevision = null; }
+            request.Dispose();
+        }
     }
     private static BitmapSource? LoadClipboardImage(string path)
     {

@@ -25,7 +25,8 @@
     <!-- WPF owns DPI configuration; WinForms supplies the tray and edge tab. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
   </PropertyGroup>
-  <ItemGroup><Compile Remove="TemperatureService\**\*.cs" /><None Remove="TemperatureService\bin\**;TemperatureService\obj\**" /></ItemGroup>
+  <ItemGroup><Compile Remove="TemperatureService\**\*.cs;Tests\**\*.cs" /><None Remove="TemperatureService\bin\**;TemperatureService\obj\**;Tests\**\bin\**;Tests\**\obj\**" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="FileDock.Verification" /></ItemGroup>
   <ItemGroup><Resource Include="Assets\*.ico;Assets\*.png" /></ItemGroup>
   <ItemGroup><PackageReference Include="NAudio.Wasapi" Version="3.3.0" /></ItemGroup>
   <ItemGroup><PackageReference Include="Markdig" Version="1.6.0" /></ItemGroup>

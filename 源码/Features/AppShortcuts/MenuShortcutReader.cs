@@ -41,9 +41,10 @@ internal static class MenuShortcutReader
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
         using var worker = Process.Start(start) ?? throw new InvalidOperationException("无法启动菜单读取程序。");
+        Task<string>? output = null;
         try
         {
-            var output = worker.StandardOutput.ReadToEndAsync();
+            output = worker.StandardOutput.ReadToEndAsync();
             await worker.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
             deadline.Token.ThrowIfCancellationRequested();
             if (worker.ExitCode == IdentityChanged || PinNative.GetWindowThreadProcessId(hwnd, out uint current) != thread ||
@@ -63,6 +64,17 @@ internal static class MenuShortcutReader
             {
                 try { worker.Kill(); }
                 catch (InvalidOperationException) when (worker.HasExited) { }
+                // Killing a child whose stdout pipe is still open can also fail with
+                // access denied or an unsupported platform error; neither is fatal.
+                catch (Win32Exception) { }
+                catch (NotSupportedException) { }
+            }
+            // Observe the abandoned read: without this the killed child's pending
+            // ReadToEndAsync surfaced later as an unobserved task exception.
+            if (output != null)
+            {
+                try { await output.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+                catch { }
             }
         }
     }
@@ -95,7 +107,9 @@ internal static class MenuShortcutReader
             if (menu != IntPtr.Zero) snapshot.ReadNative(menu, "", 0);
             // One window can expose native menu items and separate framework menus.
             // Use the same snapshot so identical observations are counted once.
-            Task.Run(() => snapshot.ReadAutomation(AutomationElement.FromHandle(hwnd), "", false, 0)).GetAwaiter().GetResult();
+            // FromHandle returns null for a window without a UI Automation provider.
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root != null) Task.Run(() => snapshot.ReadAutomation(root, "", false, 0)).GetAwaiter().GetResult();
             if (!Matches()) { Environment.ExitCode = IdentityChanged; return true; }
             using var stdout = Console.OpenStandardOutput();
             JsonSerializer.Serialize(stdout, snapshot.Rules);
@@ -108,17 +122,22 @@ internal static class MenuShortcutReader
     }
 
     internal static List<ImportedAppShortcut> ReadBatchWindow(IntPtr hwnd, uint pid, bool includeAutomation,
-        TimeSpan automationTimeout, int maxNodes = 800, int maxDepth = 16, int maxRules = 256)
+        TimeSpan automationTimeout, int maxNodes = 800, int maxDepth = 16, int maxRules = 256, bool includeNative = true)
     {
         var snapshot = new Snapshot(pid, maxNodes, maxDepth, maxRules);
-        try
+        // A second pass that only wants UI Automation must not rescan the Win32
+        // menu: the caller already merged those rules from its own first pass.
+        if (includeNative)
         {
-            IntPtr menu = GetMenu(hwnd);
-            if (menu != IntPtr.Zero) snapshot.ReadNative(menu, "", 0);
+            try
+            {
+                IntPtr menu = GetMenu(hwnd);
+                if (menu != IntPtr.Zero) snapshot.ReadNative(menu, "", 0);
+            }
+            catch (InvalidDataException) { }
+            catch (Exception e) when (e is InvalidOperationException or ArgumentException or Win32Exception or
+                COMException or UnauthorizedAccessException or IOException or OverflowException) { }
         }
-        catch (InvalidDataException) { }
-        catch (Exception e) when (e is InvalidOperationException or ArgumentException or Win32Exception or
-            COMException or UnauthorizedAccessException or IOException or OverflowException) { }
 
         if (includeAutomation && automationTimeout > TimeSpan.Zero)
         {
@@ -136,6 +155,9 @@ internal static class MenuShortcutReader
                         ElementNotAvailableException or ElementNotEnabledException) { }
                 });
                 task.Wait(automationTimeout);
+                // The timeout is a hard stop: tell the still-running walk to bail out
+                // instead of letting it keep enumerating after we returned.
+                if (!task.IsCompleted) snapshot.Abort();
             }
             catch (AggregateException) { }
         }
@@ -148,6 +170,11 @@ internal static class MenuShortcutReader
         private readonly HashSet<(string, string)> seen = [];
         private readonly object gate = new();
         private int nodes;
+        private volatile bool aborted;
+
+        // A walk that outlived its timeout keeps running on a background thread.
+        // Aborting makes it stop at the next node instead of burning CPU.
+        internal void Abort() => aborted = true;
 
         internal List<ImportedAppShortcut> CopyRules()
         {
@@ -156,7 +183,11 @@ internal static class MenuShortcutReader
 
         private void Visit(int depth)
         {
-            if (++nodes > maxNodes || depth > maxDepth) throw new InvalidDataException();
+            lock (gate)
+            {
+                if (aborted) throw new InvalidDataException();
+                if (++nodes > maxNodes || depth > maxDepth) throw new InvalidDataException();
+            }
         }
 
         private void Add(string action, string key)

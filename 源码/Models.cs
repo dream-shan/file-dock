@@ -17,6 +17,10 @@ public sealed class PinnedEntry
 public sealed class AppState
 {
     public List<ApplicationEntry> Applications {get;set;}=[];
+    public List<string> HiddenApplicationIds {get;set;}=[];
+    public List<string> PromotedApplicationIds {get;set;}=[];
+    public List<string> DemotedApplicationIds {get;set;}=[];
+    public List<string> CommonApplicationOrder {get;set;}=[];
     public Dictionary<string,ShortcutBinding>? Shortcuts {get;set;}
     public List<AppShortcutGroup> AppShortcutGroups { get; set; } = [];
     public bool WindowPinHotkeyEnabled {get;set;}=true;
@@ -50,6 +54,10 @@ public sealed class AppState
     {
         var copy = (AppState)MemberwiseClone();
         copy.Applications=Applications.Select(a=>a.Copy()).ToList();
+        copy.HiddenApplicationIds=HiddenApplicationIds.ToList();
+        copy.PromotedApplicationIds=PromotedApplicationIds.ToList();
+        copy.DemotedApplicationIds=DemotedApplicationIds.ToList();
+        copy.CommonApplicationOrder=CommonApplicationOrder.ToList();
         copy.Shortcuts=Shortcuts?.ToDictionary(p=>p.Key,p=>p.Value.Copy());
         copy.AppShortcutGroups = AppShortcutGroups.Select(group => group.Copy()).ToList();
         copy.Pins = Pins.Select(p => p.Copy()).ToList();

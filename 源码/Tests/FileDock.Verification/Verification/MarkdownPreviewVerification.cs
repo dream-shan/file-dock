@@ -60,6 +60,22 @@ internal static class MarkdownPreviewVerification
         check(bounded.Document.Blocks.Count < 3000 &&
               new TextRange(bounded.Document.ContentStart, bounded.Document.ContentEnd).Text.Contains("切换到原文"),
             "Very dense Markdown bounds the number of native elements and identifies the limit");
+
+        string nestedQuotes = string.Concat(Enumerable.Repeat("> ", 60)) + "深层引用文字";
+        var deep = (FlowDocumentScrollViewer)MarkdownPreview.Create(nestedQuotes);
+        string deepText = new TextRange(deep.Document.ContentStart, deep.Document.ContentEnd).Text;
+        check(deepText.Contains("深层引用文字") && deepText.Contains("切换到原文"),
+            "Deeply nested Markdown quotes flatten beyond the recursion limit instead of overflowing the stack");
+
+        string extremeQuotes = string.Concat(Enumerable.Repeat("> ", 400)) + "极端嵌套文字";
+        var extreme = (FlowDocumentScrollViewer)MarkdownPreview.Create(extremeQuotes);
+        check(new TextRange(extreme.Document.ContentStart, extreme.Document.ContentEnd).Text.Contains("极端嵌套文字"),
+            "Markdown nested beyond the parser limit degrades to plain text instead of failing the preview");
+
+        string nestedLists = string.Concat(Enumerable.Range(0, 40).Select(level => new string(' ', level * 2) + "- 层级\n")) + "\n";
+        var deepLists = (FlowDocumentScrollViewer)MarkdownPreview.Create(nestedLists);
+        check(new TextRange(deepLists.Document.ContentStart, deepLists.Document.ContentEnd).Text.Contains("层级"),
+            "Deeply nested Markdown lists stay readable without exceeding the recursion limit");
     }
 
     private static string TextOf(TextElement element) => new TextRange(element.ContentStart, element.ContentEnd).Text;

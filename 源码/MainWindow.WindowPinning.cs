@@ -35,10 +35,21 @@ public partial class MainWindow
     private void PickPinWindow()
     {
         if(_windowPicker!=null||_windowPinning==null||_exitSaving)return;
-        CloseModuleDialog();CollapsePanel();_inDialog=true;
+        CloseModuleDialog();CollapsePanel();
+        var scope=EnterDialogScope();
+        bool released=false;
+        void Release(){if(released)return;released=true;_windowPicker=null;scope.Dispose();QueueDesktopPresence();}
         _windowPicker=new WindowPicker(hwnd=>NotifyWindowPin(_windowPinning.Toggle(hwnd)));
-        _windowPicker.Closed+=(_,_)=>{_windowPicker=null;_inDialog=false;QueueDesktopPresence();};
-        _windowPicker.Show();
+        _windowPicker.Closed+=(_,_)=>Release();
+        try{_windowPicker.Show();}
+        catch(Exception error)
+        {
+            // A failed Show used to leave the picker field set and the dialog scope
+            // open, which blocked every later pin attempt for the rest of the session.
+            try{_windowPicker?.Close();}catch{}
+            Release();
+            NotifyWindowPin("无法打开窗口选择器："+error.Message);
+        }
     }
     private void UnpinAllWindows()
     {

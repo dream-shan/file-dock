@@ -9,6 +9,16 @@ internal static class AppMappingRuntimeVerification
 {
     internal static void Run(Action<bool,string> check)
     {
+        check(AppMappingDesktop.KeyFlags(0x25,false,0x4B00)==1&&AppMappingDesktop.KeyFlags(0x25,true,0x4B00)==3&&
+            AppMappingDesktop.KeyFlags(0x26,false,0x4800)==1&&AppMappingDesktop.KeyFlags(0x27,false,0x4D00)==1&&
+            AppMappingDesktop.KeyFlags(0x28,false,0x5000)==1&&AppMappingDesktop.KeyFlags(0x24,false,0x4700)==1&&
+            AppMappingDesktop.KeyFlags(0x23,false,0x4F00)==1&&AppMappingDesktop.KeyFlags(0x21,false,0x4900)==1&&
+            AppMappingDesktop.KeyFlags(0x22,false,0x5100)==1&&AppMappingDesktop.KeyFlags(0x2D,false,0x5200)==1&&
+            AppMappingDesktop.KeyFlags(0x2E,false,0x5300)==1&&AppMappingDesktop.KeyFlags(0x5B,false,0x5B00)==1&&
+            AppMappingDesktop.KeyFlags(0x5C,false,0x5C00)==1&&AppMappingDesktop.KeyFlags(0xA3,false,0x1D00)==1&&
+            AppMappingDesktop.KeyFlags(0xA5,false,0x3800)==1&&
+            AppMappingDesktop.KeyFlags('S',false,0x1F00)==0&&AppMappingDesktop.KeyFlags(0x70,false,0x3B00)==0,
+            "SendInput marks arrows, navigation, Windows and right-hand modifier keys as extended keys");
         var desktop = new TestDesktop();
         using var runtime = new AppMappingRuntime(desktop);
         var group = new AppShortcutGroup {
@@ -109,6 +119,81 @@ internal static class AppMappingRuntimeVerification
             check(!Key(), "Disposed runtime leaves physical input alone");
         }
         finally { Marshal.FreeHGlobal(data); }
+
+        VerifyConsumedSelfHealing(check);
+        VerifyHookReentrancyGuard(check);
+        check(NativeMethods.IsCaptureShortcut(0x2C, false, out _) &&
+              !NativeMethods.IsCaptureShortcut(0x70, false, out _) &&
+              NativeMethods.IsCaptureShortcut(0x70, true, out uint bareF1) && bareF1 == 0,
+            "Bare F1 only counts as an external capture shortcut while Snipaste is running");
+    }
+
+    // UAC prompts, the lock screen and Windows' own hook timeout can drop the KeyUp
+    // that clears a swallowed alias. Without an expiry that key is eaten forever.
+    private static void VerifyConsumedSelfHealing(Action<bool,string> check)
+    {
+        var desktop = new TestDesktop { Image = @"C:\Editors\Edit.exe" };
+        long now = 1000;
+        using var runtime = new AppMappingRuntime(desktop, () => now);
+        var group = new AppShortcutGroup {
+            Name = "Test editor", Path = @"C:\Editors\Edit.exe",
+            Manual = [new() { Action = "Save", Keys = "Shift+S", Scope = ManualShortcutScope.Application,
+                Mapping = new() { Enabled = true, Modifiers = 3, Key = 'M' } }]
+        };
+        var data = Marshal.AllocHGlobal(32);
+        try
+        {
+            bool Key(int key, bool up = false)
+            {
+                Marshal.WriteInt32(data, 0, key);
+                Marshal.WriteInt32(data, 8, 0);
+                Marshal.WriteIntPtr(data, 16, IntPtr.Zero);
+                return runtime.Handle(0, (IntPtr)(up ? 0x105 : 0x104), data);
+            }
+
+            runtime.Update([group]);
+            desktop.Held.UnionWith([0xA2, 0xA3, 0xA4]);
+            check(Key('M') && runtime.ConsumedKeyCount == 1, "A dispatched alias stays swallowed until its release");
+            now += AppMappingRuntime.ConsumedLifetimeMilliseconds - 1;
+            check(Key('M'), "A held alias keeps swallowing repeats inside its lifetime window");
+            now += 1;
+            check(!Key('M') && runtime.ConsumedKeyCount == 0,
+                "A stale swallow expires so a lost KeyUp cannot eat the key for the rest of the session");
+            int batches = desktop.Batches.Count;
+            check(Key('M') && runtime.ConsumedKeyCount == 1 && desktop.Batches.Count == batches + 1,
+                "The alias maps again once the stale swallow has been dropped");
+        }
+        finally { Marshal.FreeHGlobal(data); }
+    }
+
+    private static void VerifyHookReentrancyGuard(Action<bool,string> check)
+    {
+        var desktop = new TestDesktop { Image = @"C:\Editors\Edit.exe" };
+        using var runtime = new AppMappingRuntime(desktop);
+        var group = new AppShortcutGroup {
+            Name = "Test editor", Path = @"C:\Editors\Edit.exe",
+            Manual = [new() { Action = "Save", Keys = "Shift+S", Scope = ManualShortcutScope.Application,
+                Mapping = new() { Enabled = true, Modifiers = 3, Key = 'M' } }]
+        };
+        var data = Marshal.AllocHGlobal(32);
+        try
+        {
+            bool Key(int key, bool up = false)
+            {
+                Marshal.WriteInt32(data, 0, key);
+                Marshal.WriteInt32(data, 8, 0);
+                Marshal.WriteIntPtr(data, 16, IntPtr.Zero);
+                return runtime.Handle(0, (IntPtr)(up ? 0x105 : 0x104), data);
+            }
+
+            runtime.Update([group]);
+            desktop.Held.UnionWith([0xA2, 0xA3, 0xA4]);
+            bool reentered = true;
+            desktop.Reenter = () => reentered = Key('M');
+            check(Key('M') && !reentered && desktop.Batches.Count == 1,
+                "Input delivered while SendInput is running never re-enters the mapping runtime");
+        }
+        finally { Marshal.FreeHGlobal(data); }
     }
 
     private sealed class TestDesktop : IAppMappingDesktop
@@ -118,6 +203,7 @@ internal static class AppMappingRuntimeVerification
         internal int ForegroundReads, Accepted = int.MaxValue;
         internal Queue<int> AcceptedCounts = new();
         internal bool SwitchDuringLookup;
+        internal Action? Reenter;
         internal string? Image;
         private int window = 42;
         public bool Down(int key) => Held.Contains(key);
@@ -134,6 +220,7 @@ internal static class AppMappingRuntimeVerification
         public int Send(AppMappingStroke[] strokes)
         {
             Batches.Add(strokes);
+            Reenter?.Invoke();
             return Math.Min(AcceptedCounts.TryDequeue(out int next) ? next : Accepted, strokes.Length);
         }
     }

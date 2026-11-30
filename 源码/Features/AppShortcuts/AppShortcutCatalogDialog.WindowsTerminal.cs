@@ -131,7 +131,7 @@ internal sealed partial class AppShortcutCatalogDialog
         await ReadWindowsTerminalSource(identity.SettingsPath, returnToCatalog);
     }
 
-    private async void PickWindowsTerminalSource()
+    private async Task PickWindowsTerminalSource()
     {
         if (_busy || _closed) return;
         var identity = SelectedTerminalIdentity();

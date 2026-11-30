@@ -25,6 +25,9 @@ internal static class LiveFolderVerification
         {
             window.ExpandPanel(); await window.NavigateToFolderAsync(root);
             check(window.FolderWatcherActive,"Visible folder starts a directory watcher");
+            check(window.FolderWatcherBufferSize == MainWindow.FlatWatcherBufferBytes &&
+                  MainWindow.RecursiveWatcherBufferBytes > MainWindow.FlatWatcherBufferBytes,
+                "A flat folder watch uses a larger notification buffer than the default");
             string created=Path.Combine(root,"新增.txt");File.WriteAllText(created,"new");
             await Until(()=>Rows().Any(e=>e.Path==created));
             check(true,"External file creation appears without manual refresh");
@@ -56,6 +59,8 @@ internal static class LiveFolderVerification
             string nested=Path.Combine(child,"匹配.txt");File.WriteAllText(nested,"nested");
             await Until(()=>Rows().Any(e=>e.Path==nested));
             check(window.SearchBox.Text=="匹配","Recursive search observes child changes without losing its query");
+            check(window.FolderWatcherBufferSize == MainWindow.RecursiveWatcherBufferBytes,
+                "A recursive watch raises the notification buffer to survive subtree bursts");
             File.Delete(nested);await Until(()=>Rows().All(e=>e.Path!=nested));
             check(true,"Recursive search evicts externally deleted results");
             window.CollapsePanel();check(!window.FolderWatcherActive,"Collapsing releases directory monitoring");
@@ -70,6 +75,19 @@ internal static class LiveFolderVerification
             await window.NavigateToFolderAsync(child);File.WriteAllText(Path.Combine(root,"旧目录.txt"),"old");
             await Task.Delay(700);
             check(Rows().All(e=>e.Path.StartsWith(child+Path.DirectorySeparatorChar)),"Old directory notifications cannot overwrite a new folder view");
+
+            var beforeOverflowWatcher = window.CurrentFolderWatcher;
+            window.HandleFolderWatcherErrorForTest(new InternalBufferOverflowException("fixture overflow"));
+            check(ReferenceEquals(window.CurrentFolderWatcher, beforeOverflowWatcher) && window.FolderWatchFailures == 0,
+                "Buffer overflow refreshes without tearing down the directory watcher or counting as a fatal error");
+            window.HandleFolderWatcherErrorForTest(new IOException("fixture disconnect"));
+            check(!window.FolderWatcherActive && window.FolderWatchFailures == 1 && window.FolderWatchRetryPending,
+                "A fatal watcher error disposes the dead watcher and schedules a backoff retry");
+            await Until(() => window.FolderWatcherActive && !ReferenceEquals(window.CurrentFolderWatcher, beforeOverflowWatcher));
+            check(true, "Fatal watcher retry actually builds a fresh FileSystemWatcher");
+            await window.NavigateToFolderAsync(root);
+            check(window.FolderWatchFailures == 0, "Navigating to another directory resets previous watcher failure counts");
+
             window.GoHome();check(!window.FolderWatcherActive,"Returning home releases directory monitoring");
         }
         finally{window.LiveFolderUpdatesEnabled=false;window.GoHome();window.CollapsePanel();window.ExpandPanel();}

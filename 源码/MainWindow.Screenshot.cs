@@ -37,9 +37,11 @@ public partial class MainWindow
         bool edgeVisible = _dock?.IsVisible == true;
         bool panelActive = IsActive;
 
+        IDisposable? dialogScope = null;
         void Prepare()
         {
-            _inDialog = _ownScreenshotActive = true;
+            dialogScope ??= EnterDialogScope();
+            _ownScreenshotActive = true;
             if (State.IncludeDockInScreenshot) return;
             if (panelVisible) Hide();
             _dock?.Hide();
@@ -47,8 +49,13 @@ public partial class MainWindow
 
         void Restore()
         {
-            _inDialog = _ownScreenshotActive = false;
+            _ownScreenshotActive = false;
+            dialogScope?.Dispose();
+            dialogScope = null;
             if (_quitting || Dispatcher.HasShutdownStarted) return;
+            // A screen recorder or a lock may have started hiding the dock while the
+            // overlay was up; never resurrect either surface behind that state.
+            if (MemoryPaused || UpdateCaptureVisibility()) return;
             if (panelVisible && !IsVisible) Show();
             if (edgeVisible && _dock?.IsVisible == false) _dock.Show();
             if (panelActive && IsVisible) Activate();

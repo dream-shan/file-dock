@@ -19,7 +19,7 @@ public partial class MainWindow
         if (_themeApplied && IsDarkTheme == dark) return;
         IsDarkTheme = dark; _themeApplied = true;
         ThemePalette.Apply(dark); ApplyBlankTransparency(); ActiveModuleDialog?.RefreshTheme();
-        AppLogo.Source = new BitmapImage(new Uri("pack://application:,,,/Assets/FileDock-" + (dark ? "light" : "dark") + ".png"));
+        AppLogo.Source = new BitmapImage(new Uri("pack://application:,,,/FileDock;component/Assets/FileDock-" + (dark ? "light" : "dark") + ".png"));
         CpuCard.ApplyTheme(ThemePalette.Brush("CpuAccent"));
         GpuCard.ApplyTheme(ThemePalette.Brush("GpuAccent"));
         MemoryCard.ApplyTheme(ThemePalette.Brush("MemoryAccent"));

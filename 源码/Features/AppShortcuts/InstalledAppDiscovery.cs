@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 
 namespace FileDockDemo;
 
-internal sealed record DiscoveredApp(string Name, string Id, string? Path);
+internal sealed record DiscoveredApp(string Name, string Id, string? Path, string? TargetPath = null);
 
 internal static class InstalledAppDiscovery
 {
@@ -20,10 +20,14 @@ internal static class InstalledAppDiscovery
         {
             // Shell calls themselves are synchronous. Release the caller immediately on cancellation,
             // then let the owning thread release its COM objects when the current call returns.
-            using var registration = token.Register(() => completion.TrySetCanceled(token));
+            // 调用方可能在扫描期间释放 CTS，注册回调需要容忍令牌已失效，否则线程会以未处理异常终止。
+            CancellationTokenRegistration registration = default;
+            try { registration = token.Register(() => completion.TrySetCanceled(token)); }
+            catch (ObjectDisposedException) { }
             try { completion.TrySetResult(Read(token)); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { completion.TrySetCanceled(token); }
             catch (Exception error) { completion.TrySetException(error); }
+            finally { try { registration.Dispose(); } catch (ObjectDisposedException) { } }
         }) { IsBackground = true, Name = "File Dock installed application discovery" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -61,6 +65,11 @@ internal static class InstalledAppDiscovery
                         object? arguments = item.ExtendedProperty("System.Link.Arguments");
                         // Unknown property types cannot establish that this is an argument-free launch.
                         entry = CreateEntry(name, id, target, arguments is null or DBNull ? null : arguments.ToString());
+                        if (entry != null && !string.IsNullOrWhiteSpace(target))
+                        {
+                            string cleaned = target.Trim().Trim('"');
+                            if (cleaned.Length > 0) entry = entry with { TargetPath = cleaned };
+                        }
                     }
                     catch (COMException) { entry = new(name, id, null); }
                     if (entry != null) entries.Add(entry);

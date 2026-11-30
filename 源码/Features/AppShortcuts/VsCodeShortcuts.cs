@@ -66,7 +66,7 @@ internal static class VsCodeShortcuts
                 string key = ReadString(item, row, "key", 256, required: true);
                 if (string.IsNullOrWhiteSpace(key)) throw BadField(row, "key");
                 string command = ReadString(item, row, "command", 512, required: true);
-                string condition = ReadString(item, row, "when", 4096, required: false);
+                string condition = ReadString(item, row, "when", 4096, required: false, allowLineBreaks: true);
                 bool systemWide = false;
                 if (item.TryGetProperty("systemWide", out var systemWideValue))
                 {
@@ -84,15 +84,29 @@ internal static class VsCodeShortcuts
         }
     }
 
-    private static string ReadString(JsonElement item, int row, string property, int maxLength, bool required)
+    private static string ReadString(JsonElement item, int row, string property, int maxLength, bool required,
+        bool allowLineBreaks = false)
     {
         if (!item.TryGetProperty(property, out var value)) return !required ? "" : throw BadField(row, property);
         if (value.ValueKind != JsonValueKind.String) throw BadField(row, property);
         string text;
         try { text = value.GetString()!; }
         catch (InvalidOperationException) { throw BadField(row, property); }
-        if (text.Length > maxLength || text.Any(char.IsControl)) throw BadField(row, property);
+        if (text.Length > maxLength || HasDisallowedControl(text, allowLineBreaks)) throw BadField(row, property);
         return text;
+    }
+
+    // A `when` clause is commonly wrapped over several lines in keybindings.json,
+    // so tab/CR/LF are legitimate there. Every other control character is not.
+    private static bool HasDisallowedControl(string text, bool allowLineBreaks)
+    {
+        foreach (char value in text)
+        {
+            if (!char.IsControl(value)) continue;
+            if (allowLineBreaks && value is '\t' or '\r' or '\n') continue;
+            return true;
+        }
+        return false;
     }
 
     private static InvalidDataException BadField(int row, string property) =>

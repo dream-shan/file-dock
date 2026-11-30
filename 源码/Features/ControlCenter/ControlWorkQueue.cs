@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Threading;
@@ -40,6 +41,16 @@ internal sealed class ControlWorkQueue:IDisposable
             _commands.Add(action);return true;
         }
     }
+    // Enqueue only if the worker already exists. Stopping an inactive subsystem
+    // must not start a thread just to run a no-op.
+    internal bool PostIfRunning(Action action)
+    {
+        lock(_gate)
+        {
+            if(_disposed||_thread==null)return false;
+            _commands.Add(action);return true;
+        }
+    }
     internal Task DrainAsync()
     {
         lock(_gate){if(_thread==null||_disposed)return Task.CompletedTask;}
@@ -61,6 +72,7 @@ internal sealed class ControlChannel<TBackend,TSnapshot>:IDisposable where TBack
     private readonly Func<TSnapshot,string,TSnapshot> _withError;
     private readonly ControlWorkQueue _work;
     private readonly object _gate=new();
+    private readonly Dictionary<string,(int Generation,Action<TBackend> Action)> _coalesced=new(StringComparer.OrdinalIgnoreCase);
     private TBackend? _backend;
     private bool _active,_disposed;
     private int _generation,_pending;
@@ -75,12 +87,23 @@ internal sealed class ControlChannel<TBackend,TSnapshot>:IDisposable where TBack
     private bool Valid(int generation){lock(_gate)return !_disposed&&_active&&_generation==generation;}
     internal void SetActive(bool active)
     {
-        int generation;lock(_gate){if(_disposed||_active==active)return;_active=active;generation=++_generation;}
-        if(!active){_work.Post(()=>_backend?.Stop());return;}
+        int generation;lock(_gate){if(_disposed||_active==active)return;_active=active;generation=++_generation;_coalesced.Clear();}
+        if(!active){_work.PostIfRunning(()=>_backend?.Stop());return;}
         Current=_empty("正在读取…");Changed?.Invoke(Current);
         _work.Post(()=>Read(generation,true));
     }
-    internal void Refresh(){int generation;lock(_gate)generation=_generation;_work.Post(()=>Read(generation,true));}
+    internal void Refresh()
+    {
+        int generation;
+        lock(_gate)
+        {
+            // Refreshing an inactive subsystem would start the worker thread only
+            // for Read() to bail out on the generation check.
+            if(!_active)return;
+            generation=_generation;
+        }
+        _work.Post(()=>Read(generation,true));
+    }
     private void Notify(int generation)
     {
         lock(_gate){if(!Valid(generation)||_pending==generation)return;_pending=generation;}
@@ -99,14 +122,43 @@ internal sealed class ControlChannel<TBackend,TSnapshot>:IDisposable where TBack
     }
     internal void Command(Action<TBackend> action)
     {
-        int generation;lock(_gate)generation=_generation;
+        int generation;
+        lock(_gate)
+        {
+            // An inactive channel has no backend to command; posting would start
+            // the worker thread only for ExecuteCommand to bail out.
+            if(_disposed||!_active)return;
+            generation=_generation;
+        }
+        _work.Post(()=>ExecuteCommand(generation,action));
+    }
+    internal void CoalescedCommand(string key,Action<TBackend> action)
+    {
+        int generation;bool schedule;
+        lock(_gate)
+        {
+            if(_disposed||!_active)return;
+            generation=_generation;
+            schedule=!_coalesced.ContainsKey(key);
+            _coalesced[key]=(generation,action);
+        }
+        if(!schedule)return;
         _work.Post(()=>{
-            if(!Valid(generation)||_backend==null)return;
-            string? failure=null;try{action(_backend);}catch(Exception error){failure="操作失败："+error.Message;}
-            if(!Valid(generation))return;
-            try{var snapshot=_backend.Read();Publish(failure==null?snapshot:_withError(snapshot,failure),generation);}
-            catch(Exception error){Publish(_empty(failure??"读取失败："+error.Message),generation);}
+            Action<TBackend>? latest=null;int gen=0;
+            lock(_gate)
+            {
+                if(_coalesced.TryGetValue(key,out var pending)){_coalesced.Remove(key);gen=pending.Generation;latest=pending.Action;}
+            }
+            if(latest!=null)ExecuteCommand(gen,latest);
         });
+    }
+    private void ExecuteCommand(int generation,Action<TBackend> action)
+    {
+        if(!Valid(generation)||_backend==null)return;
+        string? failure=null;try{action(_backend);}catch(Exception error){failure="操作失败："+error.Message;}
+        if(!Valid(generation))return;
+        try{var snapshot=_backend.Read();Publish(failure==null?snapshot:_withError(snapshot,failure),generation);}
+        catch(Exception error){Publish(_empty(failure??"读取失败："+error.Message),generation);}
     }
     private void Publish(TSnapshot snapshot,int generation)
     {

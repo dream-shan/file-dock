@@ -77,9 +77,10 @@ internal static class OpenWindowMenuScanner
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
         using var worker = Process.Start(start) ?? throw new InvalidOperationException("无法启动批量窗口菜单读取程序。");
+        Task<string>? output = null;
         try
         {
-            var output = worker.StandardOutput.ReadToEndAsync();
+            output = worker.StandardOutput.ReadToEndAsync();
             await worker.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
             deadline.Token.ThrowIfCancellationRequested();
             if (worker.ExitCode != 0)
@@ -97,6 +98,15 @@ internal static class OpenWindowMenuScanner
             {
                 try { worker.Kill(); }
                 catch (InvalidOperationException) when (worker.HasExited) { }
+                catch (Win32Exception) { }
+                catch (NotSupportedException) { }
+            }
+            // Observe the abandoned read so a killed child cannot surface later as
+            // an unobserved task exception.
+            if (output != null)
+            {
+                try { await output.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+                catch { }
             }
         }
     }
@@ -159,7 +169,7 @@ internal static class OpenWindowMenuScanner
                 {
                     var uiaBudget = TimeSpan.FromMilliseconds(Math.Min(PerWindowUiaTimeoutMs, remainingMs));
                     var combined = MenuShortcutReader.ReadBatchWindow(candidate.Handle, candidate.Pid,
-                        includeAutomation: true, automationTimeout: uiaBudget);
+                        includeAutomation: true, automationTimeout: uiaBudget, includeNative: false);
                     if (StillMatches(candidate) && combined.Count > 0)
                         rules = MergeRuleLists(rules, combined);
                 }

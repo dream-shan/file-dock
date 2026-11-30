@@ -1,6 +1,10 @@
 #nullable enable
 using System;
+using System.IO;
+using System.IO.Pipes;
 using System.Linq;
+using System.Security.Principal;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -17,8 +21,214 @@ internal static class HardwareControlVerification
         VerifyVirtualGpuFilter(check);
         VerifyVendorClassificationAndCapabilities(check);
         VerifyServiceProtocolAndPresets(window, check);
+        await VerifyPipeClientSecurityAsync(check);
         await VerifyControllerAndView(window, check);
+        await VerifyWriteFeedback(window, check);
         await VerifyControllableTuningAndPresetsUi(window, check);
+    }
+
+    // The control channel always re-reads after a command, and a READ reply carries no
+    // message. WindowsHardwareBackend folds the last write text into that read; the view
+    // must show it, and must clear a stale "正在…" hint when the reply had no text.
+    private static async Task VerifyWriteFeedback(MainWindow window, Action<bool, string> check)
+    {
+        var fake = new FeedbackHardwareBackend();
+        using var hardware = new HardwareController(() => fake, window.Dispatcher);
+        using var view = new HardwareView(hardware);
+        var panel = new StackPanel();
+        panel.Children.Add(view.Home);
+        panel.Children.Add(view.Details);
+        var host = new Window
+        {
+            Content = new ScrollViewer { Content = panel }, Width = 380, Height = 640,
+            ShowActivated = false, ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.Manual, Left = -10000, Top = -10000
+        };
+        try
+        {
+            host.Show();
+            hardware.SetActive(true);
+            await hardware.DrainAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            host.UpdateLayout();
+
+            ClickButton(view.Home, "主页硬件模式：野兽");
+            check(view.ActionFeedbackVisible && view.ActionFeedbackText.StartsWith("正在切换", StringComparison.Ordinal),
+                "Switching the thermal mode shows a pending hint before the write completes");
+            await hardware.DrainAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            check(view.ActionFeedbackText == "已切换到野兽模式。",
+                "A completed mode switch replaces the pending hint with the service reply");
+
+            ClickButton(view.Details, "切换全速散热");
+            await hardware.DrainAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            check(view.ActionFeedbackText == "已写入散热设置。",
+                "A completed fan write replaces the pending hint with the service reply");
+
+            ClickButton(view.Details, "恢复 BIOS 默认");
+            await hardware.DrainAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            check(view.ActionFeedbackText == "已恢复 BIOS 默认参数。",
+                "A completed BIOS reset replaces the pending hint with the service reply");
+
+            fake.SilentWrites = true;
+            ClickButton(view.Home, "主页硬件模式：均衡");
+            check(view.ActionFeedbackText.StartsWith("正在切换", StringComparison.Ordinal),
+                "The pending hint is shown again for the next write");
+            await hardware.DrainAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            check(!view.ActionFeedbackVisible && view.ActionFeedbackText.Length == 0,
+                "A write reply without text clears the pending hint instead of leaving it stuck");
+        }
+        finally { host.Close(); }
+    }
+
+    private static void ClickButton(DependencyObject root, string name) =>
+        DisplayPowerViewVerification.Children<Button>(root)
+            .Single(button => AutomationProperties.GetName(button) == name)
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private sealed class FeedbackHardwareBackend : IHardwareBackend
+    {
+        private readonly HardwareWriteFeedback _feedback = new();
+        internal bool SilentWrites;
+        internal int Mode = HardwareFeatureCatalog.ModeBalance;
+        internal bool FullSpeed;
+
+        public void Start(Action changed) { }
+        public void Stop() { }
+        public void Dispose() { }
+
+        private HardwareControlSnapshot State(string? message) => new(
+            HardwareServiceStatus.ConnectedReady, "Lenovo Legion WMI", Mode, SupportsCustomMode: true, OnAcPower: true,
+            Fan1Rpm: 2400, Fan2Rpm: 2600, FanMaxRpm: 5200, SupportsFanFullSpeed: true, FanFullSpeed: FullSpeed,
+            Features:
+            [
+                new HardwareControlFeature(0x0102FF00, "0102FF00", "cpu-pl1", "CPU 长期功耗上限 (PL1/SPL)", "W", 30, 115, 5, 65, 65)
+            ],
+            Message: message);
+
+        private HardwareControlSnapshot Write(string message) => State(SilentWrites ? null : message);
+
+        public HardwareSnapshot Read()
+        {
+            var identity = new HardwareIdentity("LENOVO", "82WM", "Legion R9000P ARX8", "LENOVO", "LNVNB161216", "LPCN51WW",
+                HardwareFormFactor.Laptop, "AMD Ryzen 9 7945HX", "AuthenticAMD", 16, 32, 2501,
+                [new HardwareGpuInfo("NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA", "32.0.16.1714")], 0);
+            var vendor = HardwareCapabilityEvaluator.ClassifyVendorClasses([
+                "LENOVO_GAMEZONE_DATA", "LENOVO_OTHER_METHOD", "LENOVO_FAN_METHOD", "LENOVO_CAPABILITY_DATA_01"]);
+            var control = _feedback.Apply(State(null));
+            var caps = HardwareCapabilityEvaluator.Evaluate(identity, null, vendor, control);
+            return new HardwareSnapshot(identity, null, vendor, caps, DateTimeOffset.UtcNow, Control: control);
+        }
+
+        public void SetThermalMode(int mode)
+        {
+            Mode = mode;
+            _feedback.Record(Write($"已切换到{HardwareFeatureCatalog.ModeLabel(mode)}模式。"));
+        }
+        public void SetFeature(uint featureId, int value)
+        {
+            if (featureId == HardwareFeatureCatalog.FeatureFanFullSpeed) FullSpeed = value == 1;
+            _feedback.Record(Write("已写入散热设置。"));
+        }
+        public void ApplyFeatureValues(System.Collections.Generic.IReadOnlyDictionary<uint, int> featureValues, int targetMode, bool? fanFullSpeed)
+        {
+            Mode = targetMode;
+            _feedback.Record(Write("已写入自定义参数。"));
+        }
+        public void ResetDefaults()
+        {
+            Mode = HardwareFeatureCatalog.ModeBalance;
+            FullSpeed = false;
+            _feedback.Record(Write("已恢复 BIOS 默认参数。"));
+        }
+    }
+
+    private static async Task VerifyPipeClientSecurityAsync(Action<bool, string> check)
+    {
+        string pipeAuth = "FileDock.HardwareClientTest." + Guid.NewGuid().ToString("N");
+        bool serverReceivedBytes = false;
+        using (var server = new NamedPipeServerStream(pipeAuth, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous))
+        {
+            var serverTask = Task.Run(async () =>
+            {
+                await server.WaitForConnectionAsync();
+                var buf = new byte[16];
+                int n = await server.ReadAsync(buf, 0, buf.Length);
+                serverReceivedBytes = n > 0;
+            });
+            bool authRejected = false;
+            using (var client = new NamedPipeClientStream(".", pipeAuth, PipeDirection.InOut,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification))
+            {
+                try
+                {
+                    await NamedPipeHardwareServiceClient.SendToPipeAsync(client, "SET_MODE 3",
+                        _ => throw new IOException("untrusted-server"),
+                        TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3));
+                }
+                catch (IOException) { authRejected = true; }
+            }
+            await Task.WhenAny(serverTask, Task.Delay(1000));
+            check(authRejected && !serverReceivedBytes,
+                "Hardware service client aborts before writing any command when server authentication fails");
+        }
+
+        string pipeOverflow = "FileDock.HardwareClientTest." + Guid.NewGuid().ToString("N");
+        using (var server = new NamedPipeServerStream(pipeOverflow, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous))
+        {
+            var serverTask = Task.Run(async () =>
+            {
+                await server.WaitForConnectionAsync();
+                var req = new byte[64];
+                _ = await server.ReadAsync(req, 0, req.Length);
+                byte[] huge = Encoding.ASCII.GetBytes(new string('A', 256) + "\n");
+                try { await server.WriteAsync(huge, 0, huge.Length); await server.FlushAsync(); } catch { }
+            });
+            bool rejectedOversize = false;
+            using (var client = new NamedPipeClientStream(".", pipeOverflow, PipeDirection.InOut,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification))
+            {
+                try
+                {
+                    await NamedPipeHardwareServiceClient.SendToPipeAsync(client, "READ", _ => { },
+                        TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3), maxResponseBytes: 64);
+                }
+                catch (InvalidDataException) { rejectedOversize = true; }
+            }
+            await Task.WhenAny(serverTask, Task.Delay(1000));
+            check(rejectedOversize, "Hardware service client rejects oversized pipe responses to prevent OOM");
+        }
+
+        string pipeTimeout = "FileDock.HardwareClientTest." + Guid.NewGuid().ToString("N");
+        using (var server = new NamedPipeServerStream(pipeTimeout, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous))
+        {
+            var serverTask = Task.Run(async () =>
+            {
+                await server.WaitForConnectionAsync();
+                var req = new byte[64];
+                _ = await server.ReadAsync(req, 0, req.Length);
+                await Task.Delay(2000);
+            });
+            bool timedOut = false;
+            using (var client = new NamedPipeClientStream(".", pipeTimeout, PipeDirection.InOut,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification))
+            {
+                try
+                {
+                    await NamedPipeHardwareServiceClient.SendToPipeAsync(client, "READ", _ => { },
+                        TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(250));
+                }
+                catch (TimeoutException) { timedOut = true; }
+            }
+            await Task.WhenAny(serverTask, Task.Delay(1000));
+            check(timedOut, "Hardware service client enforces end-to-end read timeouts on stalled pipes");
+        }
     }
 
     private static void VerifyServiceProtocolAndPresets(MainWindow window, Action<bool, string> check)
@@ -34,6 +244,19 @@ internal static class HardwareControlVerification
         try { HardwareFeatureCatalog.ParseResponse("ERR|电池供电下禁止切换"); }
         catch (InvalidOperationException ex) { rejectedErr = ex.Message.Contains("电池供电"); }
         check(rejectedErr, "Hardware service client surfaces structured ERR responses cleanly");
+
+        // The service escapes `\` as `\\` so a single-line reply stays unambiguous.
+        // The client must undo exactly that doubling or paths and quotes leak through.
+        var escaped = HardwareFeatureCatalog.ParseResponse(
+            "OK|STATE|1|C:\\\\Program Files\\\\Lenovo|2|0|1||||0||已读取 C:\\\\Program Files\\\\FileDock\\\\FileDock.exe。|");
+        bool escapedErr = false;
+        try { HardwareFeatureCatalog.ParseResponse("ERR|未授权路径 C:\\\\Temp\\\\FileDock.exe"); }
+        catch (InvalidOperationException ex) { escapedErr = ex.Message == @"未授权路径 C:\Temp\FileDock.exe"; }
+        check(escaped.VendorFamily == @"C:\Program Files\Lenovo" &&
+              escaped.Message == @"已读取 C:\Program Files\FileDock\FileDock.exe。" && escapedErr &&
+              HardwareFeatureCatalog.Unescape(@"plain \text") == @"plain \text" &&
+              HardwareFeatureCatalog.Unescape(@"a\\b") == @"a\b",
+            "Hardware service client reverses only the service's backslash doubling");
 
         var validPreset = new HardwarePerformancePreset
         {
@@ -51,6 +274,29 @@ internal static class HardwareControlVerification
         };
         check(validPreset.Valid() && !invalidPreset.Valid(),
             "Hardware performance preset validation accepts valid BIOS-bounded modes and rejects invalid mode codes");
+
+        bool clientCrFloodRejected = false;
+        try
+        {
+            using var flood = new System.IO.MemoryStream(System.Text.Encoding.ASCII.GetBytes(new string('\r', 600) + "\n"));
+            _ = NamedPipeHardwareServiceClient.ReadLineBoundedAsync(flood, 512, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (System.IO.InvalidDataException) { clientCrFloodRejected = true; }
+        check(clientCrFloodRejected, "Hardware service client rejects CR-only floods beyond the line limit");
+
+        var fb = new HardwareWriteFeedback();
+        fb.Record(new HardwareControlSnapshot(HardwareServiceStatus.ConnectedReady, "Lenovo Legion WMI", 2, true, true, null, null, null, false, null, Array.Empty<HardwareControlFeature>(), "旧写入消息"));
+        fb.Clear();
+        var cleanRead = fb.Apply(new HardwareControlSnapshot(HardwareServiceStatus.ConnectedReady, "Lenovo Legion WMI", 2, true, true, null, null, null, false, null, Array.Empty<HardwareControlFeature>()));
+        check(cleanRead.Message == null, "Clearing write feedback on backend stop prevents stale write messages on later opens");
+
+        var unsupportedVendor = HardwareCapabilityEvaluator.ClassifyVendorClasses(["AsusAtkWmi_WMNB"]);
+        var asusId = new HardwareIdentity("ASUS", "ROG", "ROG Zephyrus", "ASUSTeK", "G14", "310",
+            HardwareFormFactor.Laptop, "AMD", "AuthenticAMD", 8, 16, 3200, [], 1);
+        var connectedUnsupported = new HardwareControlSnapshot(HardwareServiceStatus.ConnectedUnsupported, "", null, false, true, null, null, null, false, null, Array.Empty<HardwareControlFeature>());
+        var unsupportedCaps = HardwareCapabilityEvaluator.Evaluate(asusId, null, unsupportedVendor, connectedUnsupported);
+        check(unsupportedCaps.All(c => !c.Summary.Contains("（）") && c.State != HardwareCapabilityState.RequiresElevatedService),
+            "Connected unsupported vendor machines show clean labels without empty parentheses or misleading service prompts");
     }
 
     private static void VerifyVirtualGpuFilter(Action<bool, string> check)

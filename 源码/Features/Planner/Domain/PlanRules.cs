@@ -66,5 +66,5 @@ internal static class PlanRules
         if(p.ScheduleSchema==0){p.Kind="once";p.ScheduledDate=(p.Deadline??(p.Level==3 ? Start(p):Today)).Date;p.DoneDate=p.Done ? p.ScheduledDate:null;p.Migrated=true;p.ScheduleSchema=1;}
         if(p.Kind is not ("once" or "repeat") || p.RepeatRule is not ("daily" or "weekdays" or "cycle") || p.Weekdays<1 || p.Weekdays>127 || p.ActiveDays<1 || p.ActiveDays>365 || p.RestDays<1 || p.RestDays>365 || p.ScheduleSchema!=1)throw new System.IO.InvalidDataException("待办重复规则无效。");
     }
-    internal static void SetDone(PlanItem p,bool done){p.Done=done;p.DoneDate=done ? Today:null;p.CompletedAt=done ? Now:null;p.UpdatedAt=Now;}
+    internal static void SetDone(PlanItem p,bool done,DateTime? day=null){p.Done=done;p.DoneDate=done ? (day?.Date??Today):null;p.CompletedAt=done ? Now:null;p.UpdatedAt=Now;}
 }

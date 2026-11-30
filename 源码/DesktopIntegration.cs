@@ -81,6 +81,21 @@ internal static partial class NativeMethods
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr region);
     [DllImport("user32.dll")] private static extern int SetWindowRgn(IntPtr window, IntPtr region, bool redraw);
     [DllImport("user32.dll", EntryPoint = "GetDpiForWindow")] internal static extern uint WindowDpi(IntPtr window);
+    [StructLayout(LayoutKind.Sequential)] private struct NativePoint { public int X, Y; }
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(NativePoint point, uint flags);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+    internal static (double ScaleX, double ScaleY)? MonitorDpiScale(System.Drawing.Rectangle bounds)
+    {
+        try
+        {
+            var pt = new NativePoint { X = bounds.Left + bounds.Width / 2, Y = bounds.Top + bounds.Height / 2 };
+            IntPtr monitor = MonitorFromPoint(pt, 2); // MONITOR_DEFAULTTONEAREST
+            if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out uint dx, out uint dy) == 0 && dx >= 48 && dy >= 48)
+                return (dx / 96d, dy / 96d);
+        }
+        catch { }
+        return null;
+    }
     internal static void RoundEdgeWindow(IntPtr window, double width, double height)
     {
         double scale = WindowDpi(window) / 96d;

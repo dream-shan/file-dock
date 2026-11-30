@@ -10,7 +10,7 @@ public partial class MainWindow
 {
     internal static Icon LoadMarkIcon(bool light, DrawingSize size)
     {
-        var uri = new Uri("pack://application:,,,/Assets/FileDock-" + (light ? "light" : "dark") + ".ico");
+        var uri = new Uri("pack://application:,,,/FileDock;component/Assets/FileDock-" + (light ? "light" : "dark") + ".ico");
         using var stream = Application.GetResourceStream(uri)!.Stream;
         using var source = new Icon(stream, size);
         return (Icon)source.Clone();

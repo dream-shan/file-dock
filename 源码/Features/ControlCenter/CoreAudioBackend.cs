@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 
@@ -58,7 +59,11 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
         ClearDevices();_defaultOutput=DefaultId(DataFlow.Render);_defaultInput=DefaultId(DataFlow.Capture);
         using var collection=_enumerator!.EnumerateAudioEndPoints(DataFlow.All,DeviceState.Active);
         foreach(var device in collection)_devices.Add(device);
-        MMDevice? Select(DataFlow flow,string? desired,string? defaultId)=>_devices.FirstOrDefault(d=>d.DataFlow==flow&&d.ID==desired)??_devices.FirstOrDefault(d=>d.DataFlow==flow&&d.ID==defaultId)??_devices.FirstOrDefault(d=>d.DataFlow==flow);
+        static bool Match(MMDevice d,DataFlow flow,string? id){try{return d.DataFlow==flow&&(id==null||d.ID==id);}catch{return false;}}
+        MMDevice? Select(DataFlow flow,string? desired,string? defaultId)=>
+            (desired!=null?_devices.FirstOrDefault(d=>Match(d,flow,desired)):null)??
+            (defaultId!=null?_devices.FirstOrDefault(d=>Match(d,flow,defaultId)):null)??
+            _devices.FirstOrDefault(d=>Match(d,flow,null));
         _output=Select(DataFlow.Render,output,_defaultOutput);_microphone=Select(DataFlow.Capture,microphone,_defaultInput);
         if(_output!=null)
         {
@@ -93,24 +98,51 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
     private static AudioLevel? Endpoint(MMDevice? device)
     {
         if(device==null)return null;
-        var target=new AudioTarget(device.ID);string name=device.FriendlyName;
-        try{var volume=device.AudioEndpointVolume;return new(target,name,Percent(volume.MasterVolumeLevelScalar),volume.Mute);}
-        catch(Exception error){return new(target,name,0,false,"设备暂不可调节："+error.Message);}
+        string id="",name="音频设备";
+        try
+        {
+            id=device.ID;
+            name=device.FriendlyName;
+            var volume=device.AudioEndpointVolume;
+            return new(new AudioTarget(id),name,Percent(volume.MasterVolumeLevelScalar),volume.Mute);
+        }
+        catch(Exception error)
+        {
+            return id.Length==0?null:new(new AudioTarget(id),name,0,false,"设备暂不可调节："+error.Message);
+        }
     }
     private static string SessionName(AudioSessionControl session)
     {
         if(session.IsSystemSoundsSession)return "系统声音";
         string name=session.DisplayName;
         if(!string.IsNullOrWhiteSpace(name)&&!name.StartsWith("@",StringComparison.Ordinal))return name;
-        try{using var process=Process.GetProcessById((int)session.GetProcessID);return process.ProcessName;}
+        // Session 0 / already-exited processes report pid 0, which GetProcessById
+        // rejects with an argument error rather than "not found".
+        uint pid=session.GetProcessID;
+        if(pid==0)return "音频应用";
+        try{using var process=Process.GetProcessById((int)pid);return process.ProcessName;}
         catch{return "音频应用";}
+    }
+    private MMDevice? FindDevice(string id)
+    {
+        foreach(var device in _devices)
+        {
+            // A just-removed endpoint throws from ID; skip it rather than letting
+            // the whole volume write fail with a raw COMException.
+            try{if(string.Equals(device.ID,id,StringComparison.Ordinal))return device;}
+            catch(COMException){}
+        }
+        return null;
     }
     public AudioSnapshot Read(string? output,string? microphone,AudioChange change)
     {
         if(_disposed)throw new ObjectDisposedException(nameof(CoreAudioBackend));
         if(_enumerator==null){var changed=_changed??(_=>{});Start(changed);change=AudioChange.All;}
-        if((change&AudioChange.Devices)!=0||_devices.Count==0)RebuildDevices(output,microphone);
-        if((change&(AudioChange.Devices|AudioChange.Sessions))!=0)RebuildSessions();
+        bool rebuiltDevices=false;
+        if((change&AudioChange.Devices)!=0||_devices.Count==0){RebuildDevices(output,microphone);rebuiltDevices=true;}
+        // Rebuilding devices always invalidates the session handles: they belong
+        // to the previous endpoint object and must be re-enumerated in step.
+        if(rebuiltDevices||(change&AudioChange.Sessions)!=0)RebuildSessions();
         var devices=new List<AudioDevice>();
         foreach(var device in _devices){try{devices.Add(new(device.ID,device.FriendlyName,device.DataFlow==DataFlow.Capture,device.ID==(device.DataFlow==DataFlow.Capture?_defaultInput:_defaultOutput)));}catch{}}
         var values=new List<AudioLevel>();
@@ -124,7 +156,7 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
     public void Write(AudioTarget target,int? volume,bool? mute)
     {
         if(_disposed)throw new ObjectDisposedException(nameof(CoreAudioBackend));
-        var device=_devices.FirstOrDefault(d=>d.ID==target.DeviceId);
+        var device=FindDevice(target.DeviceId);
         if(device==null||device.State!=DeviceState.Active)throw new InvalidOperationException("目标设备已断开，请刷新设备列表。");
         if(target.SessionId!=null)
         {

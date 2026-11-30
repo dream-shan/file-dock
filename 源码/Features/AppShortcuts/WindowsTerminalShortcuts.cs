@@ -387,7 +387,10 @@ internal static class WindowsTerminalShortcuts
             if (text[i] != '+') continue;
             if (i == text.Length - 1)
             {
-                // Trailing "+" as the key token itself.
+                // A literal "+" key needs a separator before it ("ctrl++"). A single
+                // trailing "+" is just a dangling separator ("ctrl+shift+"), which
+                // used to be normalised into a valid chord that does not exist.
+                if (i == 0 || text[i - 1] != '+') return "";
                 string before = text[start..i].Trim();
                 if (before.Length > 0) tokens.Add(before);
                 tokens.Add("+");
@@ -395,7 +398,10 @@ internal static class WindowsTerminalShortcuts
                 break;
             }
             string part = text[start..i].Trim();
-            if (part.Length > 0) tokens.Add(part);
+            // An empty segment means "++" in the middle ("ctrl++a"), i.e. two key
+            // tokens with no separator; that is not a chord at all.
+            if (part.Length == 0) return "";
+            tokens.Add(part);
             start = i + 1;
         }
         if (start < text.Length)

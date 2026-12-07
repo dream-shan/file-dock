@@ -90,32 +90,21 @@ internal interface IWmiBatchSource
 // values, misaligned steps and unsafe battery-mode writes before touching WMI.
 internal sealed class HardwareControlEngine
 {
-    internal const int ModeQuiet = 1;
-    internal const int ModeBalance = 2;
-    internal const int ModePerformance = 3;
-    internal const int ModeCustom = 255;
-    internal const uint FeatureFanFullSpeed = 0x04020000;
+    internal const int ModeQuiet = FileDock.Shared.HardwareProtocolShared.ModeQuiet;
+    internal const int ModeBalance = FileDock.Shared.HardwareProtocolShared.ModeBalance;
+    internal const int ModePerformance = FileDock.Shared.HardwareProtocolShared.ModePerformance;
+    internal const int ModeCustom = FileDock.Shared.HardwareProtocolShared.ModeCustom;
+    internal const uint FeatureFanFullSpeed = FileDock.Shared.HardwareProtocolShared.FeatureFanFullSpeed;
     private const uint FeatureCpuFanRpm = 0x04030001;
     private const uint FeatureGpuFanRpm = 0x04030002;
 
     internal static readonly IReadOnlyDictionary<uint, CapabilitySpec> AllowedFeatures =
-        new Dictionary<uint, CapabilitySpec>
-        {
-            [0x0102FF00] = new(0x0102FF00, "cpu-pl1", "CPU 长期功耗上限 (PL1/SPL)", "W", true),
-            [0x0101FF00] = new(0x0101FF00, "cpu-pl2", "CPU 短期功耗上限 (PL2/sPPT)", "W", true),
-            [0x0103FF00] = new(0x0103FF00, "cpu-peak", "CPU 峰值功耗上限 (fPPT)", "W", true),
-            [0x0106FF00] = new(0x0106FF00, "cpu-cross", "CPU 交叉负载功耗上限", "W", true),
-            [0x0104FF00] = new(0x0104FF00, "cpu-temp", "CPU 温度上限", "°C", true),
-            [0x0202FF00] = new(0x0202FF00, "gpu-ctgp", "GPU 可配置功耗上限 (cTGP)", "W", true),
-            [0x0201FF00] = new(0x0201FF00, "gpu-boost", "GPU 动态加速功耗", "W", true),
-            [0x0203FF00] = new(0x0203FF00, "gpu-temp", "GPU 温度上限", "°C", true),
-        };
+        FileDock.Shared.HardwareProtocolShared.OrderedFeatures.ToDictionary(
+            f => f.Id,
+            f => new CapabilitySpec(f.Id, f.Key, f.Name, f.Unit, f.RequiresCustomMode));
 
     private static readonly uint[] OrderedFeatureIds =
-    [
-        0x0102FF00, 0x0101FF00, 0x0103FF00, 0x0106FF00, 0x0104FF00,
-        0x0202FF00, 0x0201FF00, 0x0203FF00
-    ];
+        FileDock.Shared.HardwareProtocolShared.OrderedFeatures.Select(f => f.Id).ToArray();
 
     private readonly ILenovoWmiTransport _wmi;
     private readonly object _gate = new();
@@ -161,6 +150,7 @@ internal sealed class HardwareControlEngine
                     "READ" when parts.Length == 1 => FormatState(ReadState(null)),
                     "SET_MODE" when parts.Length == 2 => HandleSetMode(parts[1]),
                     "SET_FEATURE" when parts.Length == 3 => HandleSetFeature(parts[1], parts[2]),
+                    "APPLY_BATCH" when parts.Length is 3 or 4 => HandleApplyBatch(parts[1], parts[2], parts.Length == 4 ? parts[3] : null),
                     "RESET_DEFAULTS" when parts.Length == 1 => HandleResetDefaults(),
                     _ => ErrorResponse("不支持的硬件控制命令。")
                 };
@@ -235,6 +225,92 @@ internal sealed class HardwareControlEngine
 
         _wmi.SetFeatureValue(id, value);
         return FormatState(ReadState($"已更新 {spec.Name} 为 {value}{spec.Unit}。"));
+    }
+
+    private string HandleApplyBatch(string modeToken, string fanToken, string? featuresToken)
+    {
+        if (!int.TryParse(modeToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out int mode) ||
+            mode is not (ModeQuiet or ModeBalance or ModePerformance or ModeCustom))
+            return ErrorResponse("性能模式值不在允许范围内。");
+
+        if (!int.TryParse(fanToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out int fanOption) ||
+            fanOption is not (-1 or 0 or 1))
+            return ErrorResponse("全速散热选项无效。");
+
+        var parsedFeatures = new List<(uint Id, int Value)>();
+        if (!string.IsNullOrWhiteSpace(featuresToken) && featuresToken != "-")
+        {
+            string[] items = featuresToken!.Split([','], StringSplitOptions.RemoveEmptyEntries);
+            if (items.Length > 16)
+                return ErrorResponse("批量写入参数数量超出限制。");
+            var seen = new HashSet<uint>();
+            foreach (string item in items)
+            {
+                int eq = item.IndexOf('=');
+                if (eq <= 0 || eq == item.Length - 1)
+                    return ErrorResponse("批量参数格式无效。");
+                string idToken = item.Substring(0, eq);
+                string hex = idToken.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? idToken.Substring(2) : idToken;
+                if (!uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint id) ||
+                    !int.TryParse(item.Substring(eq + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int val) ||
+                    !seen.Add(id))
+                    return ErrorResponse("批量参数标识或数值格式无效。");
+                if (!AllowedFeatures.ContainsKey(id))
+                    return ErrorResponse("批量参数包含不在安全白名单内的硬件特征，已拒绝写入。");
+                parsedFeatures.Add((id, val));
+            }
+        }
+
+        if (!_wmi.HasGameZone())
+            return ErrorResponse("本机未检测到受支持的 Lenovo Legion WMI 接口。");
+
+        bool onAc = _wmi.IsAcPowerConnected();
+        if ((mode == ModePerformance || mode == ModeCustom) && !onAc)
+            return ErrorResponse("电池供电下禁止切换到野兽模式或自定义模式，请先接通交流电源。");
+
+        var caps = FilterCapabilities(_wmi.ReadCapabilityData01());
+        if (mode == ModeCustom && caps.Count == 0)
+            return ErrorResponse("当前 BIOS 未提供自定义功耗与温控上限表，不支持自定义模式。");
+
+        if (mode == ModeCustom && parsedFeatures.Count > 0)
+        {
+            foreach (var (id, val) in parsedFeatures)
+            {
+                var spec = AllowedFeatures[id];
+                if (!caps.TryGetValue(id, out var limit))
+                    return ErrorResponse($"当前 BIOS 未声明「{spec.Name}」的安全范围，已取消应用。");
+                if (val < limit.Min || val > limit.Max)
+                    return ErrorResponse($"「{spec.Name}」目标值 {val} 超出 BIOS 安全范围 [{limit.Min}, {limit.Max}]，已取消应用。");
+                if ((val - limit.Min) % limit.Step != 0)
+                    return ErrorResponse($"「{spec.Name}」目标值 {val} 未按 BIOS 步长 {limit.Step} 对齐，已取消应用。");
+            }
+        }
+
+        int? currentMode = _wmi.GetSmartFanMode();
+        if (currentMode != mode)
+            _wmi.SetSmartFanMode(mode);
+
+        var failures = new List<string>();
+        int appliedCount = 0;
+        if (mode == ModeCustom)
+        {
+            foreach (var (id, val) in parsedFeatures)
+            {
+                if (TryWrite(id, val)) appliedCount++;
+                else failures.Add(AllowedFeatures[id].Name);
+            }
+        }
+
+        if (fanOption is 0 or 1 && _wmi.GetFeatureValue(FeatureFanFullSpeed) is 0 or 1)
+        {
+            if (!TryWrite(FeatureFanFullSpeed, fanOption))
+                failures.Add("全速散热开关");
+        }
+
+        string message = failures.Count == 0
+            ? (appliedCount > 0 ? $"已应用性能设置（共更新 {appliedCount} 项参数）。" : "性能设置已应用。")
+            : $"部分参数未能写入：{string.Join("、", failures)}。";
+        return FormatState(ReadState(message));
     }
 
     private string HandleResetDefaults()
@@ -351,7 +427,7 @@ internal sealed class HardwareControlEngine
             message);
     }
 
-    private static int? NormalizeRpm(int? rpm) => rpm is > 0 and <= 20000 ? rpm : null;
+    private static int? NormalizeRpm(int? rpm) => rpm is >= 0 and <= 20000 ? rpm : null;
 
     private IDisposable BeginBatch() =>
         _wmi is IWmiBatchSource source ? source.Batch() : NoopDisposable.Instance;
@@ -365,8 +441,7 @@ internal sealed class HardwareControlEngine
     // Pipe replies are single-line `|`-delimited records, so the payload must not
     // contain either delimiter. The client reverses the `\\` doubling; `|` becomes
     // `/` because no user-facing message legitimately needs a pipe character.
-    internal static string Escape(string? text) =>
-        (text ?? "").Replace("\\", "\\\\").Replace("|", "/").Replace("\r", " ").Replace("\n", " ");
+    internal static string Escape(string? text) => FileDock.Shared.HardwareProtocolShared.Escape(text);
 
     private static string ErrorResponse(string message) => "ERR|" + Escape(message);
 
@@ -491,6 +566,22 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport, IWmiBatch
     public int? GetFan2Speed() => InvokeGameZoneOut("GetFan2Speed");
     public int? GetFanMaxSpeed() => InvokeGameZoneOut("GetFanMaxSpeed");
 
+    private static EnumerationOptions QueryOptions() => new EnumerationOptions { Timeout = TimeSpan.FromSeconds(4) };
+
+    private static void ThrowIfMethodFailed(ManagementBaseObject? output, string methodName)
+    {
+        if (output == null) return;
+        foreach (PropertyData prop in output.Properties)
+        {
+            if (string.Equals(prop.Name, "ReturnValue", StringComparison.OrdinalIgnoreCase) && prop.Value != null)
+            {
+                if (Convert.ToInt64(prop.Value, CultureInfo.InvariantCulture) != 0)
+                    throw new InvalidOperationException($"{methodName} returned non-zero status.");
+                break;
+            }
+        }
+    }
+
     public void SetSmartFanMode(int mode)
     {
         var instance = GetInstance(GameZoneClass, out bool owned)
@@ -499,7 +590,8 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport, IWmiBatch
         {
             using var parameters = instance.GetMethodParameters("SetSmartFanMode");
             parameters["Data"] = (uint)mode;
-            using var _ = instance.InvokeMethod("SetSmartFanMode", parameters, null);
+            using var output = instance.InvokeMethod("SetSmartFanMode", parameters, null);
+            ThrowIfMethodFailed(output, "SetSmartFanMode");
         }
         finally { if (owned) instance.Dispose(); }
     }
@@ -511,10 +603,12 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport, IWmiBatch
             if (_capabilities != null) return _capabilities.ToArray();
         }
         var list = new List<(uint, int, int, int, int)>();
+        bool succeeded = false;
         try
         {
-            using var searcher = new ManagementObjectSearcher(WmiScope,
-                "SELECT IDs, MinValue, MaxValue, Step, DefaultValue FROM LENOVO_CAPABILITY_DATA_01");
+            using var searcher = new ManagementObjectSearcher(new ManagementScope(WmiScope),
+                new ObjectQuery("SELECT IDs, MinValue, MaxValue, Step, DefaultValue FROM LENOVO_CAPABILITY_DATA_01"),
+                QueryOptions());
             using var results = searcher.Get();
             foreach (ManagementBaseObject obj in results)
             {
@@ -528,11 +622,15 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport, IWmiBatch
                     if (id != 0) list.Add((id, min, max, step, def));
                 }
             }
+            succeeded = true;
         }
         catch { }
-        lock (_cacheGate)
+        if (succeeded)
         {
-            if (_batchDepth > 0) _capabilities = list;
+            lock (_cacheGate)
+            {
+                if (_batchDepth > 0) _capabilities = list;
+            }
         }
         return list;
     }
@@ -564,7 +662,8 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport, IWmiBatch
             using var parameters = instance.GetMethodParameters("SetFeatureValue");
             parameters["IDs"] = id;
             parameters["value"] = (uint)value;
-            using var _ = instance.InvokeMethod("SetFeatureValue", parameters, null);
+            using var output = instance.InvokeMethod("SetFeatureValue", parameters, null);
+            ThrowIfMethodFailed(output, "SetFeatureValue");
         }
         finally { if (owned) instance.Dispose(); }
     }
@@ -587,7 +686,8 @@ internal sealed class WindowsLenovoWmiTransport : ILenovoWmiTransport, IWmiBatch
 
     private static ManagementObject? EnumerateFirst(string className)
     {
-        using var searcher = new ManagementObjectSearcher(WmiScope, $"SELECT * FROM {className}");
+        using var searcher = new ManagementObjectSearcher(new ManagementScope(WmiScope),
+            new ObjectQuery($"SELECT * FROM {className}"), QueryOptions());
         using var results = searcher.Get();
         foreach (ManagementBaseObject obj in results)
         {

@@ -27,56 +27,25 @@ internal static class MenuShortcutReader
         token.ThrowIfCancellationRequested();
         uint thread = PinNative.GetWindowThreadProcessId(hwnd, out uint pid);
         if (thread == 0 || !Path.IsPathFullyQualified(expectedPath)) throw Changed();
-        var start = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("无法定位菜单读取程序。")) {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
-            StandardOutputEncoding = Encoding.UTF8
-        };
-        if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(typeof(MenuShortcutReader).Assembly.Location);
-        start.ArgumentList.Add(WorkerArgument);
-        start.ArgumentList.Add(hwnd.ToInt64().ToString(CultureInfo.InvariantCulture));
-        start.ArgumentList.Add(pid.ToString(CultureInfo.InvariantCulture));
-        start.ArgumentList.Add(thread.ToString(CultureInfo.InvariantCulture));
-        start.ArgumentList.Add(Path.GetFullPath(expectedPath));
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(10));
-        using var worker = Process.Start(start) ?? throw new InvalidOperationException("无法启动菜单读取程序。");
-        Task<string>? output = null;
-        try
-        {
-            output = worker.StandardOutput.ReadToEndAsync();
-            await worker.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
-            deadline.Token.ThrowIfCancellationRequested();
-            if (worker.ExitCode == IdentityChanged || PinNative.GetWindowThreadProcessId(hwnd, out uint current) != thread ||
-                current != pid) throw Changed();
-            if (worker.ExitCode == TooLarge) throw new InvalidDataException("菜单项过多或层级过深。");
-            if (worker.ExitCode != 0) throw new InvalidOperationException("目标软件未允许读取此窗口的菜单。");
-            return JsonSerializer.Deserialize<List<ImportedAppShortcut>>(await output.ConfigureAwait(false))
-                ?? throw new InvalidDataException("菜单读取结果无效。");
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        {
-            throw new TimeoutException("读取菜单超时，请在目标软件响应后重试。");
-        }
-        finally
-        {
-            if (!worker.HasExited)
-            {
-                try { worker.Kill(); }
-                catch (InvalidOperationException) when (worker.HasExited) { }
-                // Killing a child whose stdout pipe is still open can also fail with
-                // access denied or an unsupported platform error; neither is fatal.
-                catch (Win32Exception) { }
-                catch (NotSupportedException) { }
-            }
-            // Observe the abandoned read: without this the killed child's pending
-            // ReadToEndAsync surfaced later as an unobserved task exception.
-            if (output != null)
-            {
-                try { await output.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
-                catch { }
-            }
-        }
+        var run = await WorkerProcessRunner.RunAsync(
+            WorkerArgument,
+            [
+                hwnd.ToInt64().ToString(CultureInfo.InvariantCulture),
+                pid.ToString(CultureInfo.InvariantCulture),
+                thread.ToString(CultureInfo.InvariantCulture),
+                Path.GetFullPath(expectedPath)
+            ],
+            TimeSpan.FromSeconds(10),
+            "读取菜单超时，请在目标软件响应后重试。",
+            "无法启动菜单读取程序。",
+            "menu-shortcut-worker",
+            token).ConfigureAwait(false);
+        if (run.ExitCode == IdentityChanged || PinNative.GetWindowThreadProcessId(hwnd, out uint current) != thread ||
+            current != pid) throw Changed();
+        if (run.ExitCode == TooLarge) throw new InvalidDataException("菜单项过多或层级过深。");
+        if (run.ExitCode != 0) throw new InvalidOperationException("目标软件未允许读取此窗口的菜单。");
+        return JsonSerializer.Deserialize<List<ImportedAppShortcut>>(run.StdOut)
+            ?? throw new InvalidDataException("菜单读取结果无效。");
     }
 
     private static InvalidOperationException Changed() => new("所选窗口已关闭或不再属于该软件，请重新选择。");
@@ -92,14 +61,12 @@ internal static class MenuShortcutReader
         try
         {
             var hwnd = new IntPtr(handle);
-            using var target = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-            var imagePath = new StringBuilder(32768);
-            uint size = (uint)imagePath.Capacity;
             bool Matches() => PinNative.GetWindowThreadProcessId(hwnd, out uint current) == thread && current == pid &&
                 PinNative.IsWindowVisible(hwnd) && PinNative.GetAncestor(hwnd, 2) == hwnd;
             // Pin the process identity across the read without querying the window title or its text.
-            if (target.IsInvalid || !Matches() || !QueryFullProcessImageName(target, 0, imagePath, ref size) ||
-                !string.Equals(imagePath.ToString(), args[4], StringComparison.OrdinalIgnoreCase))
+            string? imagePath = WorkerProcessRunner.QueryProcessImagePath(pid);
+            if (!Matches() || imagePath == null ||
+                !string.Equals(imagePath, args[4], StringComparison.OrdinalIgnoreCase))
             { Environment.ExitCode = IdentityChanged; return true; }
 
             var snapshot = new Snapshot(pid, MaxNodes, MaxDepth, MaxRules);
@@ -205,6 +172,10 @@ internal static class MenuShortcutReader
         private static string Join(string parent, string name) => parent.Length == 0 ? name :
             name.Length == 0 ? parent : parent + " / " + name;
 
+        private static readonly System.Text.RegularExpressions.Regex AcceleratorAmpersand =
+            new("&&|&", System.Text.RegularExpressions.RegexOptions.Compiled);
+        private readonly StringBuilder _menuTextBuffer = new(768);
+
         internal void ReadNative(IntPtr menu, string parent, int depth)
         {
             int count = GetMenuItemCount(menu);
@@ -212,11 +183,11 @@ internal static class MenuShortcutReader
             for (int index = 0; index < count; index++)
             {
                 Visit(depth);
-                var text = new StringBuilder(768);
-                int length = GetMenuString(menu, (uint)index, text, text.Capacity, 0x400); // MF_BYPOSITION
-                if (length == text.Capacity - 1) continue;
-                var fields = text.ToString().Split('\t', 2);
-                string name = System.Text.RegularExpressions.Regex.Replace(fields[0], "&&|&", m => m.Length == 2 ? "&" : "").Trim();
+                _menuTextBuffer.Clear();
+                int length = GetMenuString(menu, (uint)index, _menuTextBuffer, _menuTextBuffer.Capacity, 0x400); // MF_BYPOSITION
+                if (length == _menuTextBuffer.Capacity - 1) continue;
+                var fields = _menuTextBuffer.ToString().Split('\t', 2);
+                string name = AcceleratorAmpersand.Replace(fields[0], m => m.Length == 2 ? "&" : "").Trim();
                 string path = Join(parent, name);
                 if (name.Length > 0 && fields.Length == 2) Add(path, fields[1]);
                 var child = GetSubMenu(menu, index);
@@ -251,9 +222,6 @@ internal static class MenuShortcutReader
     }
 
     [DllImport("user32.dll")] private static extern IntPtr GetMenu(IntPtr hwnd);
-    [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(
-        SafeProcessHandle process, uint flags, StringBuilder path, ref uint length);
     [DllImport("user32.dll")] private static extern int GetMenuItemCount(IntPtr menu);
     [DllImport("user32.dll")] private static extern IntPtr GetSubMenu(IntPtr menu, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetMenuString(

@@ -33,14 +33,17 @@ internal static class ShortcutCatalog
 {
     internal const string Wake="dock.toggle",Pin="window.pin";
     internal const string Screenshot="screen.capture", Preview="file.preview";
+    internal const string CommandPalette="command.palette";
     internal static string Application(string id)=>"app:"+id;
     internal static ShortcutBinding Default(string action)=>action switch {
         Wake=>new(){Enabled=true,Modifiers=3,Key=32},
-        Pin=>new(){Enabled=true,Modifiers=3,Key=0x54},_=>new()};
+        Pin=>new(){Enabled=true,Modifiers=3,Key=0x54},
+        CommandPalette=>new(){Enabled=true,Modifiers=3,Key=0x4B},
+        _=>new()};
     internal static void Normalize(AppState state)
     {
         if(state.Shortcuts==null)state.Shortcuts=new(){[Wake]=Default(Wake),[Pin]=new(){Enabled=state.WindowPinHotkeyEnabled,Modifiers=state.WindowPinModifiers,Key=state.WindowPinKey}};
-        foreach(var action in new[]{Wake,Pin,Screenshot,Preview})if(!state.Shortcuts.ContainsKey(action))state.Shortcuts[action]=Default(action);
+        foreach(var action in new[]{Wake,Pin,Screenshot,Preview,CommandPalette})if(!state.Shortcuts.ContainsKey(action))state.Shortcuts[action]=Default(action);
         if(state.Shortcuts.Any(pair=>string.IsNullOrWhiteSpace(pair.Key)||pair.Value==null||!pair.Value.IsValidFor(pair.Key)))throw new System.IO.InvalidDataException("快捷键配置无效。");
     }
 }

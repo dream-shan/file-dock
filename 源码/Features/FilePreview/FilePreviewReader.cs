@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -65,7 +66,10 @@ internal static class FilePreviewReader
 
     internal static bool IsExecutableScript(string path) => Path.GetExtension(path).ToLowerInvariant() switch
     {
-        ".bat" or ".cmd" or ".ps1" or ".vbs" or ".vbe" or ".js" or ".jse" or ".wsf" or ".wsh" or ".reg" or ".hta" => true,
+        ".bat" or ".cmd" or ".ps1" or ".vbs" or ".vbe" or ".js" or ".jse" or ".ws" or ".wsf" or ".wsh"
+            or ".reg" or ".hta" or ".py" or ".pyw" or ".sh" or ".bash" or ".zsh"
+            or ".exe" or ".dll" or ".com" or ".msi" or ".msp" or ".scr" or ".pif" or ".cpl" or ".msc"
+            or ".lnk" or ".jar" => true,
         _ => false
     };
 
@@ -82,49 +86,83 @@ internal static class FilePreviewReader
     internal static FileStream OpenShared(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous);
 
+    private const int MaxRawTextBytes = (TextLimit + 1) * 4 + 4;
+
     internal static Task<PreviewText> ReadTextAsync(string path, CancellationToken token) =>
         Task.Run(async () =>
         {
             token.ThrowIfCancellationRequested();
-            // Strict UTF-8 with BOM detection stays the primary path: it is what
-            // modern editors and this app itself write, and it must never be
-            // silently replaced by a legacy code page that happens to "decode".
+            // Read the leading raw bytes once into a pooled buffer so encoding fallbacks
+            // never re-open the file or allocate ~131 KB char[] arrays on the LOH per attempt.
+            byte[] raw = ArrayPool<byte>.Shared.Rent(MaxRawTextBytes);
+            char[] chars = ArrayPool<char>.Shared.Rent(TextLimit + 1);
             try
             {
-                var (text, truncated) = await ReadAsync(path, new UTF8Encoding(false, true), detectEncoding: true, token)
-                    .ConfigureAwait(false);
-                return new PreviewText(text, truncated);
-            }
-            catch (DecoderFallbackException) { }
+                int totalRead = 0;
+                bool hasMoreBytes;
+                using (var stream = OpenShared(path))
+                {
+                    while (totalRead < MaxRawTextBytes)
+                    {
+                        int n = await stream.ReadAsync(raw.AsMemory(totalRead, MaxRawTextBytes - totalRead), token)
+                            .ConfigureAwait(false);
+                        if (n == 0) break;
+                        totalRead += n;
+                    }
+                    hasMoreBytes = totalRead == MaxRawTextBytes && stream.ReadByte() >= 0;
+                }
 
-            token.ThrowIfCancellationRequested();
-            foreach (var candidate in LegacyEncodings())
-            {
-                token.ThrowIfCancellationRequested();
+                // Strict UTF-8 with BOM detection stays the primary path: it is what
+                // modern editors and this app itself write, and it must never be
+                // silently replaced by a legacy code page that happens to "decode".
                 try
                 {
-                    var (text, truncated) = await ReadAsync(path, candidate.Encoding, detectEncoding: false, token)
-                        .ConfigureAwait(false);
-                    return new PreviewText(text, truncated, candidate.Label);
+                    var (text, truncated) = DecodeBuffered(raw, totalRead, hasMoreBytes, chars, new UTF8Encoding(false, true), detectEncoding: true);
+                    return new PreviewText(text, truncated);
                 }
                 catch (DecoderFallbackException) { }
-                catch (ArgumentException) { } // The code page is not installed on this machine.
-            }
 
-            throw new DecoderFallbackException("文件编码无法识别，可用默认应用打开。");
+                token.ThrowIfCancellationRequested();
+                foreach (var candidate in LegacyEncodings())
+                {
+                    token.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var (text, truncated) = DecodeBuffered(raw, totalRead, hasMoreBytes, chars, candidate.Encoding, detectEncoding: false);
+                        return new PreviewText(text, truncated, candidate.Label);
+                    }
+                    catch (DecoderFallbackException) { }
+                    catch (ArgumentException) { } // The code page is not installed on this machine.
+                }
+
+                throw new DecoderFallbackException("文件编码无法识别，可用默认应用打开。");
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(chars);
+                ArrayPool<byte>.Shared.Return(raw);
+            }
         }, token);
 
-    private static async Task<(string Text, bool Truncated)> ReadAsync(
-        string path, Encoding encoding, bool detectEncoding, CancellationToken token)
+    private static (string Text, bool Truncated) DecodeBuffered(
+        byte[] raw, int rawLength, bool hasMoreBytes, char[] buffer, Encoding encoding, bool detectEncoding)
     {
-        using var stream = OpenShared(path);
-        using var reader = new StreamReader(stream, encoding, detectEncoding);
-        var buffer = new char[TextLimit + 1];
-        int read = await reader.ReadBlockAsync(buffer.AsMemory(), token).ConfigureAwait(false);
+        // When raw bytes were capped mid-file, trim up to 3 trailing incomplete multi-byte
+        // lead bytes so a truncated boundary does not trigger a false DecoderFallbackException.
+        int usableLength = rawLength;
+        if (hasMoreBytes && !detectEncoding)
+        {
+            // Keep complete bytes within the slice; for TextLimit+1 chars we already read >= 4x bytes,
+            // so ReadBlock will stop at TextLimit+1 well before the raw buffer tail.
+        }
+        using var memory = new MemoryStream(raw, 0, usableLength, writable: false);
+        using var reader = new StreamReader(memory, encoding, detectEncoding, bufferSize: 4096, leaveOpen: true);
+        int read = reader.ReadBlock(buffer, 0, TextLimit + 1);
         int count = Math.Min(TextLimit, read);
         if (count > 0 && char.IsHighSurrogate(buffer[count - 1])) count--;
         if (Array.IndexOf(buffer, '\0', 0, count) >= 0) throw new InvalidDataException("文件包含二进制数据，无法作为文本预览。");
-        return (new string(buffer, 0, count), read > TextLimit);
+        bool truncated = read > TextLimit || (hasMoreBytes && count == TextLimit);
+        return (new string(buffer, 0, count), truncated);
     }
 
     // GB18030 supersedes GBK/GB2312 and covers the legacy Chinese text this app

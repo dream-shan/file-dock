@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 
 namespace FileDockDemo;
@@ -18,6 +21,11 @@ internal static class VerificationRunner
     {
         if (MenuShortcutReader.TryRunWorker(args)) return Environment.ExitCode;
         if (OpenWindowMenuScanner.TryRunWorker(args)) return Environment.ExitCode;
+        if (args.Length >= 1 && args[0] == "--unit")
+        {
+            string? filter = args.Length >= 3 && args[1] == "--filter" ? args[2] : (args.Length == 2 ? args[1] : null);
+            return RunFastUnitSuites(filter);
+        }
         if (args.Length == 1 && args[0] == "--menu-shortcut-test") return MenuShortcutVerification.RunStandalone();
         if (args.Length is 2 or 3 && args[0] == "--launch-probe") return RunLaunchProbe(args[1], args.Length == 3 ? args[2] : "");
         if (args.Length == 2 && args[0] == "--memory-trim-probe") return RunMemoryProbe(args[1]);
@@ -194,6 +202,90 @@ internal static class VerificationRunner
                 GC.KeepAlive(pages);
                 return 0;
             }
+        }
+    }
+
+    // Fast headless pure-logic verification mode (--unit [--filter <name>]).
+    // Runs without MainWindow or global hotkey registration so developers and sandboxed
+    // CI lanes get sub-second feedback across all pure-logic suites with full failure collection.
+    private static int RunFastUnitSuites(string? filter)
+    {
+        App.IsSelfTest = true;
+        string tempDir = Path.Combine(Path.GetTempPath(), "FileDock.Unit." + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        int passed = 0, failed = 0, ranSuites = 0;
+        var failures = new List<string>();
+        var totalWatch = Stopwatch.StartNew();
+        try
+        {
+            void Check(bool condition, string name)
+            {
+                if (condition) passed++;
+                else { failed++; failures.Add(name); }
+            }
+
+            (string Name, Func<Task> Run)[] suites =
+            [
+                ("PlanRules", () => { PlanRulesVerification.Run(Check); return Task.CompletedTask; }),
+                ("PlannerModule", () => PlannerModuleVerification.Run(Check)),
+                ("AppMappingRules", () => { AppMappingRulesVerification.Run(Check); return Task.CompletedTask; }),
+                ("AppMappingRuntime", () => { AppMappingRuntimeVerification.Run(Check); return Task.CompletedTask; }),
+                ("AppMenuCatalog", () => { AppMenuCatalogVerification.Run(Check); return Task.CompletedTask; }),
+                ("InstalledAppDiscovery", () => { InstalledAppDiscoveryVerification.Run(Check); return Task.CompletedTask; }),
+                ("InstalledSources", () => { InstalledSourcesVerification.Run(Check); return Task.CompletedTask; }),
+                ("MarkdownPreview", () => { MarkdownPreviewVerification.Run(Check); return Task.CompletedTask; }),
+                ("Screenshot", () => { ScreenshotVerification.Run(Check); return Task.CompletedTask; }),
+                ("VsCodeShortcuts", () => VsCodeShortcutsVerification.Run(tempDir, Check)),
+                ("ApplicationIconLoader", () => ApplicationIconLoaderVerification.Run(Check)),
+                ("HardwareProtocolShared", () =>
+                {
+                    string escaped = FileDock.Shared.HardwareProtocolShared.Escape(@"C:\Test|A\nB");
+                    string unescaped = FileDock.Shared.HardwareProtocolShared.Unescape(escaped);
+                    Check(!escaped.Contains('|') && !escaped.Contains('\n') && unescaped == @"C:\Test/A\nB",
+                        "Shared hardware protocol escape/unescape round-trips slashes and sanitizes delimiters");
+                    Check(FileDock.Shared.HardwareProtocolShared.OrderedFeatures.Length ==
+                          Features.ControlCenter.HardwareFeatureCatalog.KnownFeatures.Count,
+                        "Shared hardware feature catalog matches main application metadata count");
+                    return Task.CompletedTask;
+                })
+            ];
+
+            foreach (var suite in suites)
+            {
+                if (!string.IsNullOrWhiteSpace(filter) &&
+                    !suite.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                ranSuites++;
+                var watch = Stopwatch.StartNew();
+                int beforePass = passed, beforeFail = failed;
+                try
+                {
+                    // Reset any WinForms/WPF SynchronizationContext installed by an earlier suite
+                    // (e.g. ScreenshotOverlay) so subsequent async suites do not deadlock without a message pump.
+                    SynchronizationContext.SetSynchronizationContext(null);
+                    suite.Run().WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    failures.Add($"[{suite.Name}] Unhandled exception: {ex.GetType().Name}: {ex.Message}");
+                }
+                Console.WriteLine($"[{suite.Name}] PASS={passed - beforePass} FAIL={failed - beforeFail} ({watch.ElapsedMilliseconds} ms)");
+            }
+
+            if (ranSuites == 0)
+            {
+                Console.Error.WriteLine($"No unit suite matched filter '{filter}'.");
+                return 2;
+            }
+            Console.WriteLine($"Fast unit verification finished: suites={ranSuites}, PASS={passed}, FAIL={failed} ({totalWatch.ElapsedMilliseconds} ms)");
+            foreach (string item in failures)
+                Console.Error.WriteLine("FAIL: " + item);
+            return failed == 0 ? 0 : 1;
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
 }

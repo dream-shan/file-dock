@@ -75,12 +75,18 @@ internal static class FolderSearchService
             bool truncated = false;
 
             // Breadth-first: one directory at a time, so a broad tree never keeps a
-            // stack of live enumerators (and their OS handles) per level.
+            // stack of live enumerators (and their OS handles) per level. Cap visited
+            // and queued directories so pathological trees (e.g. deep node_modules) cannot
+            // exhaust memory when searching for a non-existent keyword.
+            const int MaxQueuedDirectories = 8192;
+            const int MaxVisitedDirectories = 32768;
             var pending = new Queue<(string Path, int Depth)>();
+            int visitedDirectories = 0;
             pending.Enqueue((fullRoot, 0));
             while (pending.Count > 0)
             {
                 token.ThrowIfCancellationRequested();
+                if (++visitedDirectories > MaxVisitedDirectories) { truncated = true; break; }
                 var (directory, depth) = pending.Dequeue();
                 bool isRoot = depth == 0;
 
@@ -153,6 +159,7 @@ internal static class FolderSearchService
 
                         if (!isDirectory || (attributes & FileAttributes.ReparsePoint) != 0) continue;
                         if (depth + 1 > MaxDepth) continue;
+                        if (pending.Count >= MaxQueuedDirectories) { truncated = true; continue; }
                         pending.Enqueue((entry.FullName, depth + 1));
                     }
                 }
@@ -191,9 +198,11 @@ internal static class FolderSearchService
         if (kind == FolderSearchKind.FoldersOnly) return isDirectory;
         if (isDirectory) return false;
         if (kind == FolderSearchKind.FilesOnly) return true;
-        string ext = Path.GetExtension(name).ToLowerInvariant();
-        bool isSpreadsheet = ext is ".xls" or ".xlsx" or ".csv";
-        bool isImage = ImageFormats.IsBitmap(name) || ext == ".svg";
+        ReadOnlySpan<char> ext = Path.GetExtension(name.AsSpan());
+        bool isSpreadsheet = ext.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".csv", StringComparison.OrdinalIgnoreCase);
+        bool isImage = ext.Equals(".svg", StringComparison.OrdinalIgnoreCase) || ImageFormats.IsBitmap(name);
         return kind switch
         {
             FolderSearchKind.SpreadsheetsOnly => isSpreadsheet,

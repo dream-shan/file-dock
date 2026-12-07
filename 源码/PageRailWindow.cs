@@ -11,6 +11,7 @@ internal sealed class PageRailWindow : Window
     private readonly MainWindow _owner;
     private readonly Grid _surface=new();
     private readonly FrameworkElement _tabs,_join;
+    private HwndSource? _hwndSource;
     private bool _closed;
     internal PageRailWindow(MainWindow owner,FrameworkElement tabs,FrameworkElement join)
     {
@@ -19,9 +20,9 @@ internal sealed class PageRailWindow : Window
         AllowsTransparency=true;Background=Brushes.Transparent;ShowInTaskbar=false;ShowActivated=false;Focusable=false;
         Resources=owner.Resources;Content=_surface;
         tabs.Margin=new Thickness(0);join.Margin=new Thickness(0);_surface.Children.Add(tabs);_surface.Children.Add(join);
-        SourceInitialized+=(_,_)=>{var h=new WindowInteropHelper(this).Handle;NativeMethods.HideFromTaskSwitcher(h);HwndSource.FromHwnd(h)?.AddHook(Hook);};
+        SourceInitialized+=(_,_)=>{var h=new WindowInteropHelper(this).Handle;NativeMethods.HideFromTaskSwitcher(h);_hwndSource=HwndSource.FromHwnd(h);_hwndSource?.AddHook(Hook);};
         PreviewKeyDown+=(_,e)=>_owner.HandleRailKey(e);
-        Closed+=(_,_)=>_closed=true;
+        Closed+=(_,_)=>{_closed=true;_hwndSource?.RemoveHook(Hook);_hwndSource=null;};
     }
     internal static void MigratePosition(AppState state)
     {

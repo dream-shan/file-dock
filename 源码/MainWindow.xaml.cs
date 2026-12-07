@@ -61,6 +61,7 @@ public partial class MainWindow : Window
     }
     private readonly Dictionary<string, bool> _directoryKinds = new(StringComparer.OrdinalIgnoreCase);
     internal int CachedPathKindCount => _directoryKinds.Count;
+    internal bool TryGetCachedDirectoryKind(string path, out bool isDirectory) => _directoryKinds.TryGetValue(path, out isDirectory);
     private bool _dragging, _saveFailed;
     private Point _dragStart;
     private EntryView? _dragEntry;
@@ -130,13 +131,16 @@ public partial class MainWindow : Window
         _source?.AddHook(WindowProc);
         InitializeShortcuts();
         InitializeWindowPinning();
-        _dock = new DockTabWindow(this);
+        if (App.IsSelfTest || !State.Dock.Enabled)
+            _dock = new DockTabWindow(this);
         _trayIcon = CreateTrayIcon();
         _tray = new Forms.NotifyIcon { Icon = _trayIcon, Text = "文件坞", Visible = !App.IsSelfTest };
         UpdateShortcutHints();
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开文件坞", null, (_, _) => QueueTrayReveal());
-        menu.Items.Add("收起到屏幕边缘", null, (_, _) => Dispatcher.Invoke(CollapsePanel));
+        menu.Items.Add("打开文件坞", null, (_, _) => { if (IsDock2Active) Dispatcher.Invoke(() => _dockShell!.RevealDockFromCollapsed(activate: true)); else QueueTrayReveal(); });
+        menu.Items.Add("打开工作台…", null, (_, _) => Dispatcher.Invoke(() => _dockShell?.OpenStudio("look")));
+        menu.Items.Add("命令面板 (Ctrl+Alt+K)", null, (_, _) => Dispatcher.Invoke(() => _dockShell?.OpenCommandPalette()));
+        menu.Items.Add("收起到边缘 / 迷你胶囊", null, (_, _) => Dispatcher.Invoke(() => { if (IsDock2Active) _dockShell!.CollapseDock(manual: true); else CollapsePanel(); }));
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("窗口置顶管理…", null, (_, _) => Dispatcher.Invoke(OpenWindowPinning));
         menu.Items.Add("选择窗口置顶 / 取消", null, (_, _) => Dispatcher.Invoke(PickPinWindow));
@@ -145,7 +149,7 @@ public partial class MainWindow : Window
         menu.Items.Add("退出", null, (_, _) => Dispatcher.Invoke(Quit));
         _tray.ContextMenuStrip = menu;
         ApplyNativeTheme();
-        _tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) QueueTrayReveal(); };
+        _tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) { if (IsDock2Active) Dispatcher.Invoke(() => _dockShell!.ToggleDockWake()); else QueueTrayReveal(); } };
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += DisplaySettingsChanged;
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += TrayPreferenceChanged;
         if (!App.IsSelfTest)
@@ -155,25 +159,34 @@ public partial class MainWindow : Window
                 // Resolve the new foreground executable here so the low-level keyboard
                 // hook can answer application mappings from cache instead of opening a
                 // process handle while the OS times the callback.
-                if (eventType == 3) { PrewarmMappingForeground(); RememberMemoryForeground(); }
-                if (eventType == 3 || (objectId == 0 && childId == 0 && (eventType == 0x8001 || NativeMethods.IsTopLevelDesktopEvent(window)))) QueueDesktopPresence();
-                if (eventType == 3 || (objectId == 0 && childId == 0 &&
-                    (eventType == 0x8004 || window == NativeMethods.GetForegroundWindow()))) QueueDockRaise();
+                if (eventType == 3) { PrewarmMappingForeground(); RememberMemoryForeground(); _dockShell?.QueueDockRefresh(); }
+                // Filter EVENT_OBJECT_LOCATIONCHANGE (0x800B) to the active foreground window only so
+                // background animations/progress bars never cause event storms.
+                bool locationOfForeground = eventType != 0x800B || window == NativeMethods.GetForegroundWindow();
+                if (locationOfForeground && (eventType == 3 || (objectId == 0 && childId == 0 && (eventType == 0x8001 || NativeMethods.IsTopLevelDesktopEvent(window)))))
+                {
+                    if (!State.Dock.Enabled) QueueDesktopPresence();
+                    _dockShell?.QueuePresenceCheck();
+                }
+                if (!State.Dock.Enabled && (eventType == 3 || (objectId == 0 && childId == 0 &&
+                    (eventType == 0x8004 || window == NativeMethods.GetForegroundWindow())))) QueueDockRaise();
             };
             _foregroundHook = NativeMethods.SetWinEventHook(3, 3, IntPtr.Zero, _foregroundCallback, 0, 0, 2);
             _locationHook = NativeMethods.SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, _foregroundCallback, 0, 0, 2);
-            _reorderHook = NativeMethods.SetWinEventHook(0x8004, 0x8004, IntPtr.Zero, _foregroundCallback, 0, 0, 2);
-            if (_foregroundHook == IntPtr.Zero || _locationHook == IntPtr.Zero || _reorderHook == IntPtr.Zero)
+            if (!State.Dock.Enabled)
+                _reorderHook = NativeMethods.SetWinEventHook(0x8004, 0x8004, IntPtr.Zero, _foregroundCallback, 0, 0, 2);
+            if (_foregroundHook == IntPtr.Zero || _locationHook == IntPtr.Zero || (!State.Dock.Enabled && _reorderHook == IntPtr.Zero))
                 SetStatus("窗口变化通知不可用，仍可通过 Ctrl + Alt + Space 唤出。", true);
             WatchCaptureWindows();
             WatchDesktopPresence();
         }
-        _dock.SetMemoryPressure(_memoryPercent,false);
+        _dock?.SetMemoryPressure(_memoryPercent,false);
         InitializeDiagnostics();
     }
 
     internal void QueueDockRaise()
     {
+        if (IsDock2Active && !App.IsSelfTest) return;
         if (_quitting || SelectingAppShortcutTarget || !_isCollapsed || _foregroundUpdateQueued) return;
         _foregroundUpdateQueued = true;
         Dispatcher.BeginInvoke(() =>
@@ -229,7 +242,18 @@ public partial class MainWindow : Window
                 }
             }
             PositionPanel();
-            QueueDesktopPresence();
+            if (State.Dock.Enabled)
+            {
+                InitializeDock2();
+                // Keep legacy side drawer hidden in Dock 2.0 mode; MainWindow stays alive as service host & shortcut window.
+                Hide();
+                _pageRailWindow?.Hide();
+                _dock?.Hide();
+            }
+            else
+            {
+                QueueDesktopPresence();
+            }
             _ = LoadKindsAsync(State.Pins.Select(p => p.Path).ToArray());
             UpdatePerformanceActivity();
         }
@@ -496,26 +520,7 @@ public partial class MainWindow : Window
         AddMenu(menu, "退出文件坞", Quit);
         ShowMenu(menu, SettingsButton);
     }
-    private static bool StartupEnabled()
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-            if (key?.GetValue("FileDockDemo") is not string value) return false;
-            string? current = Environment.ProcessPath;
-            if (string.IsNullOrWhiteSpace(current)) return true;
-            // 注册表可能残留移动或重命名之前的旧路径，此时不应显示为已开启。
-            string registered = value.Trim().Trim('"');
-            try
-            {
-                registered = Path.GetFullPath(registered);
-                current = Path.GetFullPath(current);
-            }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
-            return string.Equals(registered, current, StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
-    }
+    private static bool StartupEnabled() => StartupRegistration.IsEnabled();
 
     private void Window_DragOver(object sender, DragEventArgs e)
     {
@@ -551,6 +556,13 @@ public partial class MainWindow : Window
     internal void ShowPanel(bool activate, bool reposition = true)
     {
         if (_quitting || SelectingAppShortcutTarget || UpdateCaptureVisibility()) return;
+        if (IsDock2Active && !App.IsSelfTest)
+        {
+            _dock?.Hide();
+            if (IsVisible) Hide();
+            _dockShell!.RevealDockFromCollapsed(activate: activate, fromCapsule: true);
+            return;
+        }
         _desktopPresence.Reveal();
         _passiveRevealForeground = activate ? IntPtr.Zero : NativeMethods.GetForegroundWindow();
         RememberMemoryForeground();
@@ -570,6 +582,12 @@ public partial class MainWindow : Window
     internal void CollapsePanel() => CollapsePanelCore(manual: true);
     private void CollapsePanelCore(bool manual)
     {
+        if (IsDock2Active && !App.IsSelfTest)
+        {
+            _dock?.Hide();
+            if (IsVisible) Hide();
+            return;
+        }
         if (!_quitting && UpdateCaptureVisibility()) return;
         if (manual)
         {
@@ -667,7 +685,7 @@ public partial class MainWindow : Window
     private void Window_Closing(object? sender, CancelEventArgs e) { if(_exitSaving){e.Cancel=true;return;}if(!_quitting && ActiveModuleDialog!=null){e.Cancel=true;ActiveModuleDialog.RequestClose();return;} if (!_quitting && !App.IsSelfTest) { e.Cancel = true; CollapsePanel(); } }
     private void DisplaySettingsChanged(object? sender, EventArgs e) {
         DiagnosticLog.Write("display-settings-changed");
-        Dispatcher.BeginInvoke(() => { PositionPanel(); PositionDock(); UpdateTrayIcon(); QueueDesktopPresence(); RecordDiagnosticState("display-state"); });
+        Dispatcher.BeginInvoke(() => { PositionPanel(); PositionDock(); _dockShell?.ApplySettingsChange(); UpdateTrayIcon(); QueueDesktopPresence(); RecordDiagnosticState("display-state"); });
     }
     private void UpdateKeepOpen() { KeepOpenButton.ToolTip = IsPinned ? "已固定置顶，切换应用仍显示；点击取消" : "固定置顶：切换应用仍显示"; KeepOpenButton.SetResourceReference(Control.ForegroundProperty, IsPinned ? "Accent" : "Ink"); System.Windows.Automation.AutomationProperties.SetName(KeepOpenButton, IsPinned ? "取消固定置顶" : "固定置顶"); }
     internal void SetStatus(string text, bool error = false) { if (_saveFailed && !error) return; StatusText.Text = text; StatusText.SetResourceReference(TextBlock.ForegroundProperty, error ? "Error" : "Muted"); StatusText.ToolTip = text; }
@@ -680,6 +698,7 @@ public partial class MainWindow : Window
     public void DisposeResources()
     {
         _filePreview?.Close();
+        DisposeDock2();
         DisposeWindowPinning();
         _controlCenter?.Dispose();
         _appMappings.Dispose();

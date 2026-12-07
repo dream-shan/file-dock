@@ -7,6 +7,8 @@ using System.Windows.Controls.Primitives;
 
 namespace FileDockDemo.Features.ControlCenter;
 
+internal sealed record WirelessQuickState(bool? IsOn,bool Connected,bool CanToggle,string Summary,string? Tooltip);
+
 internal sealed class WirelessView:IDisposable
 {
     private readonly WifiControlPane _wifi;
@@ -14,6 +16,10 @@ internal sealed class WirelessView:IDisposable
     internal FrameworkElement Home{get;}
     internal FrameworkElement WifiDetails=>_wifi.Details;
     internal FrameworkElement BluetoothDetails=>_bluetooth.Details;
+    internal WirelessQuickState WifiState=>_wifi.CurrentState;
+    internal WirelessQuickState BluetoothState=>_bluetooth.CurrentState;
+    internal event Action<WirelessQuickState>? WifiStateChanged{add=>_wifi.QuickStateChanged+=value;remove=>_wifi.QuickStateChanged-=value;}
+    internal event Action<WirelessQuickState>? BluetoothStateChanged{add=>_bluetooth.QuickStateChanged+=value;remove=>_bluetooth.QuickStateChanged-=value;}
 
     internal WirelessView(Action showWifi,Action showBluetooth,Action showAudio,bool native)
     {
@@ -26,6 +32,8 @@ internal sealed class WirelessView:IDisposable
     internal void SetActive(bool active){_wifi.SetActive(active);_bluetooth.SetActive(active);}
     internal void ShowDetails(FrameworkElement? panel){_wifi.SetDetails(panel==WifiDetails);_bluetooth.SetDetails(panel==BluetoothDetails);}
     internal void Refresh(){_wifi.RequestRefresh();_bluetooth.RequestRefresh();}
+    internal void ToggleWifi()=>_wifi.Toggle();
+    internal void ToggleBluetooth()=>_bluetooth.Toggle();
     public void Dispose(){_wifi.Dispose();_bluetooth.Dispose();}
 
     internal static void OpenSettings(string uri,WirelessOperationScope scope)

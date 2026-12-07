@@ -54,9 +54,11 @@ internal sealed class StateSaveCoordinator : IDisposable
     internal async Task<bool> CommitAsync(Action<AppState> change, Action<AppState> apply)
     {
         if (_disposed) return false;
-        await _gate.WaitAsync();
+        bool acquired = false;
         try
         {
+            await _gate.WaitAsync();
+            acquired = true;
             if (_disposed) return false;
             var candidate = _state.Copy();
             change(candidate);
@@ -67,18 +69,25 @@ internal sealed class StateSaveCoordinator : IDisposable
             apply(candidate);
             return true;
         }
+        catch (ObjectDisposedException) when (_disposed) { return false; }
         catch (Exception error) { if (!_disposed) _report(error); return false; }
-        finally { try { _gate.Release(); } catch (ObjectDisposedException) { } }
+        finally { if (acquired) { try { _gate.Release(); } catch (ObjectDisposedException) { } } }
     }
 
     internal async Task<bool> FlushAsync()
     {
         if (_disposed) return false;
         CancelDebounce();
-        await _gate.WaitAsync();
-        try { return !_disposed && await WriteAsync(_state.Copy(), _requested); }
+        bool acquired = false;
+        try
+        {
+            await _gate.WaitAsync();
+            acquired = true;
+            return !_disposed && await WriteAsync(_state.Copy(), _requested);
+        }
+        catch (ObjectDisposedException) when (_disposed) { return false; }
         catch (Exception error) { if (!_disposed) _report(error); return false; }
-        finally { try { _gate.Release(); } catch (ObjectDisposedException) { } }
+        finally { if (acquired) { try { _gate.Release(); } catch (ObjectDisposedException) { } } }
     }
 
     internal async Task<bool> FlushForExitAsync(Func<SaveExitChoice> choose)

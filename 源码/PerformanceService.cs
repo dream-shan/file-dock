@@ -123,7 +123,8 @@ internal sealed class NvidiaMetrics : IDisposable
     private const int PciBusOffset = 20, PciDeviceOffset = 24;
     private const int PciBusIdOffset = 36, PciBusIdLength = 32;
     private IntPtr _library, _device;
-    private bool _attempted;
+    private bool _permanentlyUnavailable;
+    private long _nextAttemptTick;
     private string _name = PlaceholderName;
     private GpuPciAddress? _pci;
     private NvmlSimple? _shutdown;
@@ -138,15 +139,15 @@ internal sealed class NvidiaMetrics : IDisposable
 
     internal Reading Read()
     {
-        if (!_attempted)
+        if (_device == IntPtr.Zero && !_permanentlyUnavailable && Environment.TickCount64 >= _nextAttemptTick)
         {
-            _attempted = true;
+            _nextAttemptTick = Environment.TickCount64 + 15_000;
             try
             {
                 _library = NativeLibrary.Load(Path.Combine(Environment.SystemDirectory, "nvml.dll"));
-                if (Get<NvmlSimple>("nvmlInit_v2")() != 0) { Dispose(); return new(null, _name, null, null, null); }
+                if (Get<NvmlSimple>("nvmlInit_v2")() != 0) { ReleaseLibrary(); return new(null, _name, null, null, null); }
                 _shutdown = Get<NvmlSimple>("nvmlShutdown");
-                if (Get<NvmlDevice>("nvmlDeviceGetHandleByIndex_v2")(0, out _device) != 0) { Dispose(); return new(null, _name, null, null, null); }
+                if (Get<NvmlDevice>("nvmlDeviceGetHandleByIndex_v2")(0, out _device) != 0) { ReleaseLibrary(); return new(null, _name, null, null, null); }
                 var name = new System.Text.StringBuilder(128);
                 if (Get<NvmlName>("nvmlDeviceGetName")(_device, name, (uint)name.Capacity) == 0) _name = name.ToString();
                 _temperature = Get<NvmlTemperature>("nvmlDeviceGetTemperature");
@@ -154,11 +155,29 @@ internal sealed class NvidiaMetrics : IDisposable
                 _pciInfo = TryGet<NvmlPciInfo>("nvmlDeviceGetPciInfo_v3") ?? TryGet<NvmlPciInfo>("nvmlDeviceGetPciInfo_v2");
                 _pci = ReadPci();
             }
-            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { Dispose(); }
+            catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
+            {
+                _permanentlyUnavailable = true;
+                ReleaseLibrary();
+            }
+            catch (EntryPointNotFoundException)
+            {
+                ReleaseLibrary();
+            }
         }
         if (_device == IntPtr.Zero || _temperature == null || _memory == null) return new(null, _name, null, null, null);
-        double? temperature = _temperature(_device, 0, out uint degrees) == 0 ? PerformanceService.ValidTemperature(degrees) : null;
-        bool hasMemory = _memory(_device, out var memory) == 0 && memory.Total > 0;
+        int tempStatus = _temperature(_device, 0, out uint degrees);
+        int memStatus = _memory(_device, out var memory);
+        // After a GPU TDR or D3cold power transition NVML returns non-zero on both calls;
+        // tear down and retry after the backoff interval so telemetry self-heals.
+        if (tempStatus != 0 && memStatus != 0)
+        {
+            ReleaseLibrary();
+            _nextAttemptTick = Environment.TickCount64 + 15_000;
+            return new(null, _name, null, null, null);
+        }
+        double? temperature = tempStatus == 0 ? PerformanceService.ValidTemperature(degrees) : null;
+        bool hasMemory = memStatus == 0 && memory.Total > 0;
         return new(temperature, _name, hasMemory ? memory.Used : null, hasMemory ? memory.Total : null, _pci);
     }
 
@@ -220,11 +239,13 @@ internal sealed class NvidiaMetrics : IDisposable
         catch (EntryPointNotFoundException) { return null; }
     }
 
-    public void Dispose()
+    private void ReleaseLibrary()
     {
         _shutdown?.Invoke(); _shutdown = null; _temperature = null; _memory = null; _device = IntPtr.Zero; _pciInfo = null; _pci = null;
         if (_library != IntPtr.Zero) { NativeLibrary.Free(_library); _library = IntPtr.Zero; }
     }
+
+    public void Dispose() => ReleaseLibrary();
     [StructLayout(LayoutKind.Sequential)] private struct Memory { public ulong Total, Free, Used; }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlSimple();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlDevice(uint index, out IntPtr device);

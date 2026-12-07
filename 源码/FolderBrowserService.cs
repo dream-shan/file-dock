@@ -52,6 +52,7 @@ internal static class FolderBrowserService
                 }
                 catch (IOException) { continue; }
                 catch (UnauthorizedAccessException) { continue; }
+                catch (System.Security.SecurityException) { continue; }
 
                 if ((attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0)
                     continue;
@@ -67,6 +68,7 @@ internal static class FolderBrowserService
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
+                catch (System.Security.SecurityException) { }
 
                 // A missing optional timestamp/size should not hide an otherwise
                 // identifiable entry. Shortcuts remain files; no targets are read.

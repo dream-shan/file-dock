@@ -35,12 +35,12 @@ internal sealed class WindowsPowerBackend:IPowerBackend
     internal WindowsPowerBackend(bool enabled=true)=>_enabled=enabled;
     public void Start(Action changed)
     {
-        Stop();_modeAccess.Reset();if(!_enabled)return;_changed=changed;_started=true;SystemEvents.PowerModeChanged+=PowerChanged;int generation=Volatile.Read(ref _generation);
-        _callback=(mode,_)=>{if(generation!=Volatile.Read(ref _generation))return;Volatile.Write(ref _effective,mode);_changed?.Invoke();};
+        Stop();_modeAccess.Reset();if(!_enabled)return;Volatile.Write(ref _changed,changed);_started=true;SystemEvents.PowerModeChanged+=PowerChanged;int generation=Volatile.Read(ref _generation);
+        _callback=(mode,_)=>{try{if(generation!=Volatile.Read(ref _generation))return;Volatile.Write(ref _effective,mode);Volatile.Read(ref _changed)?.Invoke();}catch(Exception ex){DiagnosticLog.Error("power-effective-callback",ex);}};
         try{if(Native.PowerRegisterForEffectivePowerModeNotifications(2,_callback,IntPtr.Zero,out _registration)!=0)_registration=IntPtr.Zero;}
         catch(EntryPointNotFoundException){_registration=IntPtr.Zero;}
     }
-    private void PowerChanged(object sender,PowerModeChangedEventArgs args)=>_changed?.Invoke();
+    private void PowerChanged(object sender,PowerModeChangedEventArgs args)=>Volatile.Read(ref _changed)?.Invoke();
     private static Native.SystemPowerStatus Status()
     {
         if(!Native.GetSystemPowerStatus(out var status))throw new Win32Exception(Marshal.GetLastWin32Error());return status;
@@ -145,9 +145,11 @@ internal sealed class WindowsPowerBackend:IPowerBackend
     }
     public void Stop()
     {
-        _changed=null;Interlocked.Increment(ref _generation);
+        Volatile.Write(ref _changed,null);Interlocked.Increment(ref _generation);
         if(_started)SystemEvents.PowerModeChanged-=PowerChanged;_started=false;
+        var callback=_callback;
         if(_registration!=IntPtr.Zero){Native.PowerUnregisterFromEffectivePowerModeNotifications(_registration);_registration=IntPtr.Zero;}
+        GC.KeepAlive(callback);
         _callback=null;Volatile.Write(ref _effective,-1);
     }
     public void Dispose()=>Stop();

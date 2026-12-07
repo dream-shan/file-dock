@@ -45,6 +45,7 @@ public partial class MainWindow
             if (State.IncludeDockInScreenshot) return;
             if (panelVisible) Hide();
             _dock?.Hide();
+            _dockShell?.SetCaptureHidden(true);
         }
 
         void Restore()
@@ -56,10 +57,14 @@ public partial class MainWindow
             // A screen recorder or a lock may have started hiding the dock while the
             // overlay was up; never resurrect either surface behind that state.
             if (MemoryPaused || UpdateCaptureVisibility()) return;
-            if (panelVisible && !IsVisible) Show();
-            if (edgeVisible && _dock?.IsVisible == false) _dock.Show();
-            if (panelActive && IsVisible) Activate();
-            UpdatePageRail();
+            if (!IsDock2Active || App.IsSelfTest)
+            {
+                if (panelVisible && !IsVisible) Show();
+                if (edgeVisible && _dock?.IsVisible == false) _dock.Show();
+                if (panelActive && IsVisible) Activate();
+                UpdatePageRail();
+            }
+            _dockShell?.SetCaptureHidden(false);
             QueueDesktopPresence();
         }
 

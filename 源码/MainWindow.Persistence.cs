@@ -21,7 +21,8 @@ public partial class MainWindow
     private void QueuePinOperation(Func<Task> operation)
     {
         if(_exitSaving)return;
-        var task=operation();_pinOperations=_pinOperations.IsCompleted?task:Task.WhenAll(_pinOperations,task);
+        var task=AwaitQuietlyAsync(operation(),"pin-operation");
+        _pinOperations=_pinOperations.IsCompleted?task:Task.WhenAll(_pinOperations,task);
     }
 
     private async Task<bool> SavePinsAsync(Action<List<PinnedEntry>> change)
@@ -32,7 +33,7 @@ public partial class MainWindow
                 change(candidate.Pins);for(int i=0;i<candidate.Pins.Count;i++)candidate.Pins[i].Order=i;
             },candidate=>State.Pins=candidate.Pins);
             if(saved){PruneDirectoryKinds();ApplyFilters();return true;}
-            if(App.IsSelfTest||MessageBox.Show(this,"保存失败，原有常用入口未改变。是否重试此次操作？", "文件坞",
+            if(App.IsSelfTest||ShowPrompt("保存失败，原有常用入口未改变。是否重试此次操作？", "文件坞",
                 MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.Yes)!=MessageBoxResult.Yes)return false;
         }
     }
@@ -64,7 +65,7 @@ public partial class MainWindow
             await AwaitQuietlyAsync(_controlPreferenceSave, "exit-control-preference");
             await AwaitQuietlyAsync(Planner.WaitForIdleAsync(), "exit-planner-idle");
             if(ActiveModuleDialog!=null){ActiveModuleDialog.RequestClose();if(ActiveModuleDialog!=null)return;}
-            bool saved=await _saves.FlushForExitAsync(()=>MessageBox.Show(this,
+            bool saved=await _saves.FlushForExitAsync(()=>ShowPrompt(
                 "配置仍未保存。\n\n是：重试保存\n否：放弃尚未保存的设置并退出\n取消：返回程序", "文件坞",
                 MessageBoxButton.YesNoCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel) switch {
                     MessageBoxResult.Yes=>SaveExitChoice.Retry,MessageBoxResult.No=>SaveExitChoice.Discard,_=>SaveExitChoice.Cancel});

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 
@@ -16,6 +17,7 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
     private MMDeviceNotificationClient? _notifications;
     private readonly List<MMDevice> _devices=[];
     private readonly Dictionary<string,AudioSessionControl> _sessions=new();
+    private readonly Dictionary<string,string> _sessionNames=new();
     private MMDevice? _output,_microphone;
     private Action<AudioChange>? _changed;
     private string? _defaultOutput,_defaultInput;
@@ -24,7 +26,7 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
     public void Start(Action<AudioChange> changed)
     {
         if(_disposed)throw new ObjectDisposedException(nameof(CoreAudioBackend));
-        Stop();_changed=changed;
+        Stop();Volatile.Write(ref _changed,changed);
         _enumerator=new MMDeviceEnumerator();
         _notifications=_enumerator.CreateNotificationClient(false);
         _notifications.DeviceAdded+=(_,_)=>Notify(AudioChange.Devices);
@@ -33,9 +35,13 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
         _notifications.DefaultDeviceChanged+=(_,_)=>Notify(AudioChange.Devices);
         // Volume writes can also raise property notifications: do not rebuild on them.
     }
-    private void Notify(AudioChange flags)=>_changed?.Invoke(flags);
+    private void Notify(AudioChange flags)=>Volatile.Read(ref _changed)?.Invoke(flags);
     private void VolumeChanged(AudioVolumeNotificationData data)=>Notify(AudioChange.Values);
-    private void SessionCreated(object sender,AudioSessionControl session)=>Notify(AudioChange.Sessions);
+    private void SessionCreated(object sender,AudioSessionControl session)
+    {
+        try{session?.Dispose();}catch{}
+        Notify(AudioChange.Sessions);
+    }
     private string? DefaultId(DataFlow flow)
     {
         if(_enumerator!.TryGetDefaultAudioEndpoint(flow,Role.Multimedia,out var device))
@@ -44,7 +50,7 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
     private void ClearSessions()
     {
         foreach(var session in _sessions.Values){try{session.UnRegisterEventClient(this);}catch{}try{session.Dispose();}catch{}}
-        _sessions.Clear();_sessionError=null;
+        _sessions.Clear();_sessionNames.Clear();_sessionError=null;
     }
     private void ClearDevices()
     {
@@ -148,7 +154,13 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
         var values=new List<AudioLevel>();
         if(_output!=null)foreach(var pair in _sessions)
         {
-            try{var volume=pair.Value.SimpleAudioVolume;values.Add(new(new(_output.ID,pair.Key),SessionName(pair.Value),Percent(volume.Volume),volume.Mute));}
+            try
+            {
+                var volume=pair.Value.SimpleAudioVolume;
+                if(!_sessionNames.TryGetValue(pair.Key,out var sessionName))
+                    _sessionNames[pair.Key]=sessionName=SessionName(pair.Value);
+                values.Add(new(new(_output.ID,pair.Key),sessionName,Percent(volume.Volume),volume.Mute));
+            }
             catch{ /* Closed audio sessions are reconciled by the next session event or refresh. */ }
         }
         return new(devices,Endpoint(_output),Endpoint(_microphone),values,_sessionError);
@@ -170,7 +182,7 @@ internal sealed class CoreAudioBackend : IAudioBackend,IAudioSessionEventsHandle
     }
     public void Stop()
     {
-        _changed=null;try{_notifications?.Dispose();}finally{_notifications=null;}
+        Volatile.Write(ref _changed,null);try{_notifications?.Dispose();}finally{_notifications=null;}
         ClearDevices();_enumerator?.Dispose();_enumerator=null;
     }
     public void Dispose(){if(_disposed)return;Stop();_disposed=true;}

@@ -195,12 +195,37 @@ internal static class HardwareControlEngineVerification
             check(crFloodRejected && line == "PING",
                 "Service pipe line reader rejects CR-only floods beyond maxBytes while trimming normal CRLF");
         }
+
+        // Batch apply: single transaction validation + write + zero-RPM fan visibility
+        var batchWmi = new FakeLenovoWmi { Mode = 2, Fan1 = 0, Fan2 = 0 };
+        var batchEngine = new HardwareControlEngine(batchWmi);
+        string zeroRpmRead = batchEngine.HandleCommand("READ");
+        check(zeroRpmRead.StartsWith("OK|STATE|1|Lenovo Legion WMI|2|1|1|0|0|5200|", StringComparison.Ordinal),
+            "Zero-RPM stopped fans are preserved as 0 instead of being dropped as unavailable");
+
+        int beforeInvalid = batchWmi.Writes;
+        string badBatch = batchEngine.HandleCommand("APPLY_BATCH 255 1 0102FF00=80,0202FF00=999");
+        check(badBatch.StartsWith("ERR|", StringComparison.Ordinal) && batchWmi.Writes == beforeInvalid && batchWmi.Mode == 2,
+            "APPLY_BATCH rejects out-of-range parameters up front without performing any partial writes");
+
+        string goodBatch = batchEngine.HandleCommand("APPLY_BATCH 255 1 0102FF00=80,0202FF00=125");
+        check(goodBatch.StartsWith("OK|STATE|1|", StringComparison.Ordinal) && batchWmi.Mode == 255 &&
+              batchWmi.Values[0x0102FF00] == 80 && batchWmi.Values[0x0202FF00] == 125 && batchWmi.Values[0x04020000] == 1,
+            "APPLY_BATCH switches mode, writes validated power limits and enables full-speed fan in one transaction");
+
+        batchWmi.FailWriteId = 0x0202FF00;
+        string partialBatch = batchEngine.HandleCommand("APPLY_BATCH 255 -1 0102FF00=85,0202FF00=130");
+        check(partialBatch.StartsWith("OK|STATE|1|", StringComparison.Ordinal) && partialBatch.Contains("部分参数未能写入") &&
+              batchWmi.Values[0x0102FF00] == 85,
+            "APPLY_BATCH reports partial feature write failures transparently while returning refreshed state");
     }
 
     private sealed class FakeLenovoWmi : ILenovoWmiTransport
     {
         internal bool OnAc = true;
         internal int Mode = 2;
+        internal int Fan1 = 2400;
+        internal int Fan2 = 2600;
         internal int Writes;
         internal uint FailWriteId;
         internal IReadOnlyList<(uint Id, int Min, int Max, int Step, int DefaultValue)>? Capabilities;
@@ -215,8 +240,8 @@ internal static class HardwareControlEngineVerification
         public bool IsAcPowerConnected() => OnAc;
         public int? GetSmartFanMode() => Mode;
         public void SetSmartFanMode(int mode) => Mode = mode;
-        public int? GetFan1Speed() => 2400;
-        public int? GetFan2Speed() => 2600;
+        public int? GetFan1Speed() => Fan1;
+        public int? GetFan2Speed() => Fan2;
         public int? GetFanMaxSpeed() => 5200;
 
         public IReadOnlyList<(uint Id, int Min, int Max, int Step, int DefaultValue)> ReadCapabilityData01() =>

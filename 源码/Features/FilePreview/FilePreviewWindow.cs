@@ -35,6 +35,7 @@ internal sealed partial class FilePreviewWindow : Window
     private double _zoom = 1;
     private bool _actualPixels;
     private bool _closed;
+    private bool _gateDisposed;
 
     internal FilePreviewWindow(ResourceDictionary theme)
     {
@@ -80,19 +81,30 @@ internal sealed partial class FilePreviewWindow : Window
         {
             _closed = true;
             _request?.Cancel();
-            if (_loadGate.Wait(0))
-            {
-                try { ReleasePdf(); }
-                finally { try { _loadGate.Release(); } catch (ObjectDisposedException) { } }
-                // 没有进行中的加载时才释放信号量，仍在收尾的加载继续沿用原实例。
-                try { _loadGate.Dispose(); } catch (ObjectDisposedException) { }
-            }
+            TryDisposeLoadGate();
             _image.Source = null;
             _content.Content = null;
             _controls.Children.Clear();
             _fileNavigation.Children.Clear();
             _moveFile = null;
         };
+    }
+
+    private void TryDisposeLoadGate()
+    {
+        if (_gateDisposed) return;
+        try
+        {
+            if (!_loadGate.Wait(0)) return;
+            try { ReleasePdf(); }
+            finally { try { _loadGate.Release(); } catch (ObjectDisposedException) { } }
+            _gateDisposed = true;
+            try { _loadGate.Dispose(); } catch (ObjectDisposedException) { }
+        }
+        catch (ObjectDisposedException)
+        {
+            _gateDisposed = true;
+        }
     }
 
     internal Task ShowFileAsync(string path)
@@ -215,6 +227,7 @@ internal sealed partial class FilePreviewWindow : Window
             {
                 try { if (_closed || (token.IsCancellationRequested && openFile)) ReleasePdf(); }
                 finally { try { _loadGate.Release(); } catch (ObjectDisposedException) { } }
+                if (_closed) TryDisposeLoadGate();
             }
             if (ReferenceEquals(_request, request)) _request = null;
             request.Dispose();

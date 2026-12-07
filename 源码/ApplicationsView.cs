@@ -55,6 +55,7 @@ internal sealed class ApplicationsView : UserControl, IDisposable
     private readonly Queue<string> _iconOrder = new();
     private readonly List<TileIconBinding> _iconBindings = [];
     private readonly List<WrapPanel> _tilePanels = [];
+    private readonly DispatcherTimer _searchDebounce;
     private List<string> _currentCommonKeys = [];
     private CancellationTokenSource? _renderIconsCts;
     private string? _pressed;
@@ -216,12 +217,27 @@ internal sealed class ApplicationsView : UserControl, IDisposable
         Grid.SetColumn(_clearSearchButton, 2);
         searchGrid.Children.Add(_clearSearchButton);
 
+        _searchDebounce = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(120) };
+        _searchDebounce.Tick += (_, _) =>
+        {
+            _searchDebounce.Stop();
+            if (!_disposed) Render(preserveScroll: false);
+        };
         _searchBox.TextChanged += (_, _) =>
         {
             bool hasText = _searchBox.Text.Length > 0;
             _searchPlaceholder.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
             _clearSearchButton.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
-            Render(preserveScroll: false);
+            if (App.IsSelfTest || !hasText)
+            {
+                _searchDebounce.Stop();
+                Render(preserveScroll: false);
+            }
+            else
+            {
+                _searchDebounce.Stop();
+                _searchDebounce.Start();
+            }
         };
 
         searchBorder.Child = searchGrid;
@@ -470,26 +486,27 @@ internal sealed class ApplicationsView : UserControl, IDisposable
 
         var menu = new ContextMenu();
         void Item(string text, Action action) { var item = new MenuItem { Header = text }; item.Click += (_, _) => action(); menu.Items.Add(item); }
+        void AsyncItem(string text, Func<Task> action) => AddAsyncMenuItem(menu, text, action);
 
         if (isPinnedSection)
         {
-            Item("取消固定", async () => await _setPinned(entry.Id, false));
+            AsyncItem("取消固定", () => _setPinned(entry.Id, false));
             menu.Items.Add(new Separator());
             Item("编辑入口…", () => _edit(entry));
             Item("设置快捷键…", () => _shortcut(entry));
             if (!entry.IsShellApp) Item("打开所在位置", () => _revealLocation(entry.Path));
             menu.Items.Add(new Separator());
-            Item("移除入口", async () => await _remove(entry.Id));
+            AsyncItem("移除入口", () => _remove(entry.Id));
         }
         else
         {
             Item("打开", () => _launch(entry));
-            Item("固定到顶部", async () => await _setPinned(entry.Id, true));
+            AsyncItem("固定到顶部", () => _setPinned(entry.Id, true));
             Item("编辑入口…", () => _edit(entry));
             Item("设置快捷键…", () => _shortcut(entry));
             if (!entry.IsShellApp) Item("打开所在位置", () => _revealLocation(entry.Path));
             menu.Items.Add(new Separator());
-            Item("隐藏或移除", async () => await _hideOrRemoveEntry(entry));
+            AsyncItem("隐藏或移除", () => _hideOrRemoveEntry(entry));
         }
         menu.Opened += (_, _) => _menu(true);
         menu.Closed += (_, _) => _menu(false);
@@ -515,11 +532,12 @@ internal sealed class ApplicationsView : UserControl, IDisposable
 
         var menu = new ContextMenu();
         void Item(string text, Action action) { var item = new MenuItem { Header = text }; item.Click += (_, _) => action(); menu.Items.Add(item); }
+        void AsyncItem(string text, Func<Task> action) => AddAsyncMenuItem(menu, text, action);
         Item("打开", () => _launchDiscovered(app));
-        Item("固定到顶部", async () => await _pinDiscovered(app));
+        AsyncItem("固定到顶部", () => _pinDiscovered(app));
         if (!string.IsNullOrWhiteSpace(app.Path)) Item("打开所在位置", () => _revealLocation(app.Path));
         menu.Items.Add(new Separator());
-        Item("隐藏此应用", async () => await _hideDiscovered(app.Id));
+        AsyncItem("隐藏此应用", () => _hideDiscovered(app.Id));
         menu.Opened += (_, _) => _menu(true);
         menu.Closed += (_, _) => _menu(false);
         button.ContextMenu = menu;
@@ -527,6 +545,18 @@ internal sealed class ApplicationsView : UserControl, IDisposable
         string cacheKey = !string.IsNullOrWhiteSpace(app.Path) ? "path:" + app.Path : "app:" + app.Id;
         RegisterTileIcon(button, image, fallback, cacheKey, app.Path, app.Id);
         return button;
+    }
+
+    private void AddAsyncMenuItem(ContextMenu menu, string text, Func<Task> action)
+    {
+        var item = new MenuItem { Header = text };
+        item.Click += async (_, _) =>
+        {
+            if (_disposed) return;
+            try { await action(); }
+            catch (Exception ex) { DiagnosticLog.Error("applications-menu-action", ex); }
+        };
+        menu.Items.Add(item);
     }
 
     private void AttachSameSectionDrag(Button button, Border iconPlate, string format, string dragKey, Func<string, Task> onDropKey)
@@ -723,6 +753,7 @@ internal sealed class ApplicationsView : UserControl, IDisposable
     public void Dispose()
     {
         _disposed = true;
+        _searchDebounce.Stop();
         _renderIconsCts?.Cancel();
         _renderIconsCts?.Dispose();
         _renderIconsCts = null;

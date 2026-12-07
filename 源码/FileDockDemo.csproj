@@ -24,7 +24,13 @@
     <DebugType>none</DebugType>
     <!-- WPF owns DPI configuration; WinForms supplies the tray and edge tab. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
   </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+    <RuntimeHostConfigurationOption Include="System.GC.RetainVM" Value="false" />
+  </ItemGroup>
   <ItemGroup><Compile Remove="TemperatureService\**\*.cs;Tests\**\*.cs" /><None Remove="TemperatureService\bin\**;TemperatureService\obj\**;Tests\**\bin\**;Tests\**\obj\**" /></ItemGroup>
   <ItemGroup><InternalsVisibleTo Include="FileDock.Verification" /></ItemGroup>
   <ItemGroup><Resource Include="Assets\*.ico;Assets\*.png" /></ItemGroup>

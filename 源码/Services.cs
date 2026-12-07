@@ -108,6 +108,8 @@ public sealed class StorageService
 
     private static void Validate(AppState state)
     {
+        state.Dock ??= new Features.DockShell.DockSettings();
+        state.Dock.Normalize();
         DesktopPresence.NormalizeMode(state);
         if(state.WindowPinKey<1||state.WindowPinKey>254||(state.WindowPinModifiers&3)==0||(state.WindowPinModifiers&~15u)!=0)
         {state.WindowPinKey=0x54;state.WindowPinModifiers=3;}

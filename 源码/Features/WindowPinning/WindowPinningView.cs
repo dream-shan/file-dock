@@ -179,7 +179,7 @@ internal sealed class WindowPinningView : IModuleDialog
         {
             var row=new StackPanel{Margin=new Thickness(0,0,0,8)};
             row.Children.Add(new TextBlock{Text=pin.Title,TextTrimming=TextTrimming.CharacterEllipsis,ToolTip=pin.Title});
-            row.Children.Add(new TextBlock{Text=PinNative.ProcessName(pin.Process),FontSize=12});
+            row.Children.Add(new TextBlock{Text=_module.ProcessNameFor(pin.Process),FontSize=12});
             row.Children.Add(Button("取消置顶",()=>{_message.Text=_module.Remove(pin.Handle);Render();}));_list.Children.Add(row);
         }
         } finally {_rendering=false;}
@@ -202,7 +202,15 @@ internal sealed class WindowPinningView : IModuleDialog
         return timer;
     }
     public void OnClosed()=>OnHidden();
-    public void FocusInitial()=>_shortcut.Focus();
+    public void FocusInitial()
+    {
+        if (_details.Visibility == Visibility.Visible)
+        {
+            if (_shortcut.IsLoaded && _shortcut.IsVisible) { _shortcut.Focus(); return; }
+            if (_removeAll.IsVisible) { _removeAll.Focus(); return; }
+        }
+        _run.Focus();
+    }
     public void RestoreFocus() { }
     public void RequestClose()=>_host.CloseDialog(this);
     public void HandleWindowKey(KeyEventArgs e){if(e.Key==Key.Escape){RequestClose();e.Handled=true;}}

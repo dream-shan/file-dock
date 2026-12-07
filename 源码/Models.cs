@@ -1,3 +1,4 @@
+using FileDockDemo.Features.DockShell;
 using FileDockDemo.Features.Planner;
 using System;
 using System.Collections.Generic;
@@ -50,9 +51,11 @@ public sealed class AppState
     public string? PreferredBrightnessDisplayId {get;set;}
     public List<Features.ControlCenter.HardwarePerformancePreset> HardwarePresets { get; set; } = [];
     public string ThemeMode { get; set; } = "System";
+    public DockSettings Dock { get; set; } = new();
     internal AppState Copy()
     {
         var copy = (AppState)MemberwiseClone();
+        copy.Dock = (Dock ?? new DockSettings()).Copy();
         copy.Applications=Applications.Select(a=>a.Copy()).ToList();
         copy.HiddenApplicationIds=HiddenApplicationIds.ToList();
         copy.PromotedApplicationIds=PromotedApplicationIds.ToList();

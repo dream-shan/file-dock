@@ -1,8 +1,11 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace FileDockDemo;
 
@@ -75,9 +78,16 @@ public sealed class App : Application
             window.SetStatus("旧开机启动路径未能更新，请在设置中重新开启开机启动。");
         app._showRegistration = ThreadPool.RegisterWaitForSingleObject(app._showEvent, (_, _) => app.Dispatcher.BeginInvoke(() => {
             DiagnosticLog.Write("existing-instance-activation");
-            window.ExpandPanel();
+            if (window.IsDock2Active) window.DockShell!.RevealDockFromCollapsed(activate: true);
+            else window.ExpandPanel();
         }), null, -1, false);
-        app.Startup += (_, _) => window.Show();
+        app.Startup += (_, _) =>
+        {
+            if (window.State.Dock.Enabled)
+                window.StartHeadlessForDock2();
+            else
+                window.Show();
+        };
 
         int result = app.Run();
         DiagnosticLog.Write("message-loop-return", $"exitCode={result}");

@@ -130,14 +130,18 @@ public partial class MainWindow
                         QueueSnipasteCheck();
                     }
                     if (NativeMethods.IsCaptureShortcut(key, allowBareF1, out uint modifiers) &&
-                        ActiveModuleDialog is not ShortcutSettingsView { Recording: true } &&
-                        _shortcuts?.MatchesRegistered(ShortcutCatalog.Screenshot, modifiers, key) != true &&
-                        !(IsActive && MatchesFilePreviewShortcut(modifiers, key) && FocusedPreviewFile() != null))
+                        _shortcuts?.MatchesRegistered(ShortcutCatalog.Screenshot, modifiers, key) != true)
                     {
-                        // Hiding the dock is WPF work; doing it here would risk the OS
-                        // silently unhooking us after LowLevelHooksTimeout. BeginCaptureShortcut
-                        // runs at DispatcherPriority.Send and hides the dock itself.
-                        Dispatcher.BeginInvoke(BeginCaptureShortcut, DispatcherPriority.Send);
+                        uint capturedModifiers = modifiers;
+                        int capturedKey = key;
+                        // Defer all WPF state/visual-tree checks and dock hiding off WH_KEYBOARD_LL
+                        // so the hook callback never risks LowLevelHooksTimeout silent unhooking.
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (_quitting || ActiveModuleDialog is ShortcutSettingsView { Recording: true }) return;
+                            if (IsActive && MatchesFilePreviewShortcut(capturedModifiers, capturedKey) && FocusedPreviewFile() != null) return;
+                            BeginCaptureShortcut();
+                        }, DispatcherPriority.Send);
                     }
                 }
             }
@@ -176,12 +180,13 @@ public partial class MainWindow
 
     internal void BeginCaptureShortcut()
     {
-        if (_ownScreenshotActive || _quitting || _dock == null || _captureActive) return;
+        if (_ownScreenshotActive || _quitting || (_dock == null && !IsDock2Active) || _captureActive) return;
         _capturePendingUntil = Environment.TickCount64 + 1500;
         _captureActive = true;
         RecordDiagnosticState("capture-shortcut");
         HoldCaptureInteraction();
-        _dock.Hide();
+        _dock?.Hide();
+        _dockShell?.SetCaptureHidden(true);
         _captureRecovery?.Start();
     }
 
@@ -196,8 +201,8 @@ public partial class MainWindow
         bool wasActive = _captureActive;
         _captureActive = active;
         if (active != wasActive) RecordDiagnosticState("capture-state-changed");
-        if (active) { HoldCaptureInteraction(); _dock?.Hide(); _captureRecovery?.Start(); }
-        else { RestoreCaptureInteraction(); _captureRecovery?.Stop(); if (wasActive) { if (_isCollapsed) QueueDockRaise(); QueueDesktopPresence(); } }
+        if (active) { HoldCaptureInteraction(); _dock?.Hide(); _dockShell?.SetCaptureHidden(true); _captureRecovery?.Start(); }
+        else { RestoreCaptureInteraction(); _dockShell?.SetCaptureHidden(false); _captureRecovery?.Stop(); if (wasActive) { if (_isCollapsed) QueueDockRaise(); QueueDesktopPresence(); } }
         return active;
     }
 }

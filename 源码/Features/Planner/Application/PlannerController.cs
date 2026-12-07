@@ -25,6 +25,15 @@ internal sealed class PlannerController : IDisposable
     internal IReadOnlyList<PlanItem> Items(bool managing,DateTime today)=>_store.Read()
         .Where(p=>managing || PlanRules.Appears(p,today))
         .OrderBy(p=>PlanRules.DoneToday(p,today)).ThenBy(p=>p.CreatedAt).ToArray();
+    internal IReadOnlyList<CountdownItem> ReadCountdowns()=>_store.ReadCountdowns();
+    internal IReadOnlyList<CountdownItem> Countdowns(bool includeAll,DateTime today)=>_store.ReadCountdowns()
+        .Where(p=>includeAll||p.Annual||p.Days(today)>=0)
+        .OrderBy(p=>p.Days(today)<0).ThenBy(p=>p.Next(today)).ToArray();
+    internal Task<bool> SaveCountdownAsync(string? replaceId,CountdownItem? value)=>Execute(()=>{
+        var list=_store.ReadCountdowns().Where(p=>p.Id!=replaceId).Select(p=>p.Copy()).ToList();
+        if(value!=null)list.Add(value.Copy());
+        return _store.WriteCountdownsAsync(list);
+    });
     internal PlanItem CreateDraft(PlanItem? item)
     {
         var draft=item?.Copy()??new PlanItem{ScheduleSchema=1,Level=3,ScheduledDate=PlanRules.Today};

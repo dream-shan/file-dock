@@ -10,11 +10,11 @@ public sealed partial class PlannerView
     private IPlannerStore? _countdownStore;private CountdownCard? _countdownEditor;private bool _datesCollapsed,_allDates;
     private void RenderCountdowns(DateTime today)
     {
-        if(_countdownStore==null)return;
+        if(_controller==null||_countdownStore==null)return;
         var panel=new StackPanel{Margin=new Thickness(0,0,0,12)};
         var heading=new DockPanel();
-        var saved=_countdownStore.ReadCountdowns();
-        var items=saved.Where(p=>_allDates||p.Annual||p.Days(today)>=0).OrderBy(p=>p.Days(today)<0).ThenBy(p=>p.Next(today)).ToArray();
+        var saved=_controller.ReadCountdowns();
+        var items=_controller.Countdowns(_allDates,today);
         if(saved.Count>2||_allDates||saved.Any(p=>!p.Annual&&p.Days(today)<0))
         {
             var all=Button(_allDates?"收起":"查看全部",()=>{_allDates=!_allDates;_datesCollapsed=false;Render();});
@@ -54,21 +54,20 @@ public sealed partial class PlannerView
                 card.SetResourceReference(Border.BackgroundProperty,"PaneCard");card.SetResourceReference(Border.BorderBrushProperty,"PaneOutline");
                 rows.Children.Add(card);
             }
-            if(items.Length==0)rows.Children.Add(Label("添加考试、生日等重要日期",true));
+            if(items.Count==0)rows.Children.Add(Label("添加考试、生日等重要日期",true));
             panel.Children.Add(new ScrollViewer{Content=rows,MaxHeight=_allDates?150:128,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
         }
         Header(panel);
     }
     private void EditCountdown(CountdownItem? item)
     {
-        if(_host==null||_countdownStore==null||IsEditing)return;
-        var host=_host;var store=_countdownStore;
+        if(_host==null||_controller==null||_countdownStore==null||IsEditing)return;
+        var host=_host;var controller=_controller;
         CountdownCard? card=null;
-        // 保存回调在 await 之后才访问视图状态：Detach 会把 _host/_countdownStore 置空，
+        // 保存回调在 await 之后才访问视图状态：Detach 会把 _host/_controller 置空，
         // 因此这里改用局部快照，并以 ReferenceEquals 判断卡片是否仍属于本视图。
         card=new CountdownCard(item,host,async value=>{
-            var list=store.ReadCountdowns().Where(p=>p.Id!=item?.Id).ToList();if(value!=null)list.Add(value);
-            if(!await store.WriteCountdownsAsync(list))return false;
+            if(!await controller.SaveCountdownAsync(item?.Id,value))return false;
             if(ReferenceEquals(_countdownEditor,card))_countdownEditor=null;
             if(card!=null)host.CloseDialog(card);
             Render();host.ShowStatus(value==null?"已删除重要日期":"已保存重要日期");return true;

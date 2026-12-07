@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace FileDockTemperature;
 
@@ -67,86 +70,147 @@ internal sealed class TemperatureService : ServiceBase
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null), PipeAccessRights.ReadWrite, AccessControlType.Allow));
         return security;
     }
+    private static NamedPipeServerStream CreatePipeServer(string name, int bufferSize, PipeSecurity security) =>
+        new NamedPipeServerStream(name, PipeDirection.InOut, 2,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, bufferSize, bufferSize, security);
+
+    private static void ResetOrReplacePipe(ref NamedPipeServerStream? pipe, string name, int bufferSize, PipeSecurity security, bool forceReplace)
+    {
+        if (pipe == null) return;
+        if (!forceReplace)
+        {
+            try
+            {
+                if (pipe.IsConnected) pipe.Disconnect();
+                return;
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            catch (IOException) { }
+        }
+        NamedPipeServerStream? replacement = null;
+        try { replacement = CreatePipeServer(name, bufferSize, security); }
+        catch { /* Handled on the next loop iteration with backoff. */ }
+        try { pipe.Dispose(); } catch { }
+        pipe = replacement;
+    }
+
     private async Task Serve()
     {
         var security = CreateLocalPipeSecurity();
+        NamedPipeServerStream? pipe = null;
         try
         {
             while (!_stop.IsCancellationRequested)
             {
+                bool forceReplace = false;
                 try
                 {
-                    using var pipe = new NamedPipeServerStream("FileDock.Temperature.v1", PipeDirection.InOut, 2,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 256, 256, security);
+                    pipe ??= CreatePipeServer("FileDock.Temperature.v1", 256, security);
+                    var activePipe = pipe;
                     // .NET Framework does not reliably cancel an already pending
                     // pipe read from its token alone. Closing the handle does.
-                    using var stopRegistration = _stop.Token.Register(() => pipe.Dispose());
-                    await pipe.WaitForConnectionAsync(_stop.Token).ConfigureAwait(false);
-                    var auth = _authenticator.AuthenticateTemperaturePipe(pipe);
+                    using var stopRegistration = _stop.Token.Register(() => { try { activePipe.Dispose(); } catch { } });
+                    await activePipe.WaitForConnectionAsync(_stop.Token).ConfigureAwait(false);
+                    var auth = _authenticator.AuthenticateTemperaturePipe(activePipe);
                     if (!auth.Allowed)
                     {
                         _diagnostics.Write("auth", new UnauthorizedAccessException());
+                        ResetOrReplacePipe(ref pipe, "FileDock.Temperature.v1", 256, security, forceReplace: false);
                         await Task.Delay(NextAuthBackoffMilliseconds(), _stop.Token).ConfigureAwait(false);
                         continue;
                     }
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                    using var timeoutRegistration = deadline.Token.Register(() => pipe.Dispose());
+                    using var timeoutRegistration = deadline.Token.Register(() => { try { activePipe.Dispose(); } catch { } });
                     deadline.CancelAfter(1500);
                     var request = new byte[1];
-                    if (await pipe.ReadAsync(request, 0, 1, deadline.Token).ConfigureAwait(false) != 1 || request[0] > 1) continue;
+                    if (await activePipe.ReadAsync(request, 0, 1, deadline.Token).ConfigureAwait(false) != 1 || request[0] > 1)
+                    {
+                        ResetOrReplacePipe(ref pipe, "FileDock.Temperature.v1", 256, security, forceReplace: false);
+                        continue;
+                    }
                     deadline.CancelAfter(8000);
                     if (request[0] == 1) _sampler.Sample();
                     var response = new byte[16];
                     Buffer.BlockCopy(BitConverter.GetBytes(_sampler.Temperature), 0, response, 0, 8);
                     Buffer.BlockCopy(BitConverter.GetBytes(_sampler.Samples), 0, response, 8, 8);
-                    await pipe.WriteAsync(response, 0, response.Length, deadline.Token).ConfigureAwait(false);
+                    await activePipe.WriteAsync(response, 0, response.Length, deadline.Token).ConfigureAwait(false);
+                    ResetOrReplacePipe(ref pipe, "FileDock.Temperature.v1", 256, security, forceReplace: false);
                 }
-                catch (OperationCanceledException) { }
-                catch (ObjectDisposedException) { }
-                catch (IOException) { if (!_stop.IsCancellationRequested) await Task.Delay(100, _stop.Token).ConfigureAwait(false); }
-                catch (UnauthorizedAccessException) { await Task.Delay(1000, _stop.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { forceReplace = true; }
+                catch (ObjectDisposedException) { forceReplace = true; }
+                catch (IOException)
+                {
+                    ResetOrReplacePipe(ref pipe, "FileDock.Temperature.v1", 256, security, forceReplace: true);
+                    if (!_stop.IsCancellationRequested) await Task.Delay(100, _stop.Token).ConfigureAwait(false);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    try { pipe?.Dispose(); } catch { }
+                    pipe = null;
+                    await Task.Delay(1000, _stop.Token).ConfigureAwait(false);
+                }
                 catch (Exception error)
                 {
                     _diagnostics.Write("update", error);
+                    ResetOrReplacePipe(ref pipe, "FileDock.Temperature.v1", 256, security, forceReplace: true);
                     if (!_stop.IsCancellationRequested)
                         await Task.Delay(FailureBackoffMilliseconds, _stop.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (forceReplace && !_stop.IsCancellationRequested)
+                        ResetOrReplacePipe(ref pipe, "FileDock.Temperature.v1", 256, security, forceReplace: true);
                 }
             }
         }
         catch (OperationCanceledException) { }
-        finally { _sampler.Dispose(); }
+        finally
+        {
+            try { pipe?.Dispose(); } catch { }
+            _sampler.Dispose();
+        }
     }
     private async Task ServeHardwareControl()
     {
         var security = CreateLocalPipeSecurity();
         var utf8 = new UTF8Encoding(false);
+        NamedPipeServerStream? pipe = null;
         try
         {
             while (!_stop.IsCancellationRequested)
             {
+                bool forceReplace = false;
                 try
                 {
-                    using var pipe = new NamedPipeServerStream("FileDock.HardwareControl.v1", PipeDirection.InOut, 2,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, security);
-                    using var stopRegistration = _stop.Token.Register(() => pipe.Dispose());
-                    await pipe.WaitForConnectionAsync(_stop.Token).ConfigureAwait(false);
+                    pipe ??= CreatePipeServer("FileDock.HardwareControl.v1", 4096, security);
+                    var activePipe = pipe;
+                    using var stopRegistration = _stop.Token.Register(() => { try { activePipe.Dispose(); } catch { } });
+                    await activePipe.WaitForConnectionAsync(_stop.Token).ConfigureAwait(false);
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                    using var timeoutRegistration = deadline.Token.Register(() => pipe.Dispose());
+                    using var timeoutRegistration = deadline.Token.Register(() => { try { activePipe.Dispose(); } catch { } });
                     deadline.CancelAfter(1500);
 
-                    var auth = _authenticator.AuthenticateHardwarePipe(pipe);
+                    var auth = _authenticator.AuthenticateHardwarePipe(activePipe);
                     if (!auth.Allowed)
                     {
                         _diagnostics.Write("auth", new UnauthorizedAccessException());
                         byte[] denied = utf8.GetBytes("ERR|" + HardwareControlEngine.Escape(auth.Reason) + "\n");
-                        await pipe.WriteAsync(denied, 0, denied.Length, deadline.Token).ConfigureAwait(false);
-                        await pipe.FlushAsync(deadline.Token).ConfigureAwait(false);
+                        // Never block on FlushAsync for unauthenticated clients: a malicious client
+                        // that connects without reading would stall the single accept loop.
+                        try { await activePipe.WriteAsync(denied, 0, denied.Length, deadline.Token).ConfigureAwait(false); }
+                        catch (IOException) { }
+                        ResetOrReplacePipe(ref pipe, "FileDock.HardwareControl.v1", 4096, security, forceReplace: false);
                         await Task.Delay(NextAuthBackoffMilliseconds(), _stop.Token).ConfigureAwait(false);
                         continue;
                     }
 
-                    string? command = await PipeLineReader.ReadLineBoundedAsync(pipe, MaxHardwareCommandBytes, utf8, deadline.Token).ConfigureAwait(false);
-                    if (string.IsNullOrWhiteSpace(command)) continue;
+                    string? command = await PipeLineReader.ReadLineBoundedAsync(activePipe, MaxHardwareCommandBytes, utf8, deadline.Token).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(command))
+                    {
+                        ResetOrReplacePipe(ref pipe, "FileDock.HardwareControl.v1", 4096, security, forceReplace: false);
+                        continue;
+                    }
 
                     deadline.CancelAfter(8000);
                     string reply;
@@ -155,23 +219,43 @@ internal sealed class TemperatureService : ServiceBase
                         reply = _hardware.HandleCommand(command!.Trim()) + "\n";
                     }
                     byte[] payload = utf8.GetBytes(reply);
-                    await pipe.WriteAsync(payload, 0, payload.Length, deadline.Token).ConfigureAwait(false);
-                    await pipe.FlushAsync(deadline.Token).ConfigureAwait(false);
+                    await activePipe.WriteAsync(payload, 0, payload.Length, deadline.Token).ConfigureAwait(false);
+                    await activePipe.FlushAsync(deadline.Token).ConfigureAwait(false);
+                    ResetOrReplacePipe(ref pipe, "FileDock.HardwareControl.v1", 4096, security, forceReplace: false);
                 }
-                catch (InvalidDataException) { }
-                catch (OperationCanceledException) { }
-                catch (ObjectDisposedException) { }
-                catch (IOException) { if (!_stop.IsCancellationRequested) await Task.Delay(100, _stop.Token).ConfigureAwait(false); }
-                catch (UnauthorizedAccessException) { await Task.Delay(1000, _stop.Token).ConfigureAwait(false); }
+                catch (InvalidDataException)
+                {
+                    ResetOrReplacePipe(ref pipe, "FileDock.HardwareControl.v1", 4096, security, forceReplace: false);
+                }
+                catch (OperationCanceledException) { forceReplace = true; }
+                catch (ObjectDisposedException) { forceReplace = true; }
+                catch (IOException)
+                {
+                    ResetOrReplacePipe(ref pipe, "FileDock.HardwareControl.v1", 4096, security, forceReplace: true);
+                    if (!_stop.IsCancellationRequested) await Task.Delay(100, _stop.Token).ConfigureAwait(false);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    try { pipe?.Dispose(); } catch { }
+                    pipe = null;
+                    await Task.Delay(1000, _stop.Token).ConfigureAwait(false);
+                }
                 catch (Exception error)
                 {
                     _diagnostics.Write("update", error);
+                    ResetOrReplacePipe(ref pipe, "FileDock.HardwareControl.v1", 4096, security, forceReplace: true);
                     if (!_stop.IsCancellationRequested)
                         await Task.Delay(FailureBackoffMilliseconds, _stop.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (forceReplace && !_stop.IsCancellationRequested)
+                        ResetOrReplacePipe(ref pipe, "FileDock.HardwareControl.v1", 4096, security, forceReplace: true);
                 }
             }
         }
         catch (OperationCanceledException) { }
+        finally { try { pipe?.Dispose(); } catch { } }
     }
 
     private static int NextAuthBackoffMilliseconds()
@@ -183,32 +267,10 @@ internal sealed class TemperatureService : ServiceBase
 
 internal static class PipeLineReader
 {
-    internal static async Task<string?> ReadLineBoundedAsync(Stream stream, int maxBytes, Encoding encoding, CancellationToken token)
-    {
-        // Read in blocks: one ReadAsync per byte meant a syscall per character of
-        // every command. The pipe protocol is strictly one line per request, so a
-        // second line in the same block would be lost and is rejected instead.
-        var block = new byte[256];
-        var bytes = new List<byte>(128);
-        int received = 0;
-        while (true)
-        {
-            int read = await stream.ReadAsync(block, 0, block.Length, token).ConfigureAwait(false);
-            if (read == 0) break;
-            int end = Array.IndexOf(block, (byte)'\n', 0, read);
-            int take = end < 0 ? read : end;
-            for (int index = 0; index < take; index++)
-            {
-                if (++received > maxBytes)
-                    throw new InvalidDataException("Command exceeded maximum length.");
-                byte value = block[index];
-                if (value == (byte)'\r') continue;
-                bytes.Add(value);
-            }
-            if (end < 0) continue;
-            if (end + 1 < read) throw new InvalidDataException("Received more than one command line in a single read.");
-            break;
-        }
-        return bytes.Count == 0 ? null : encoding.GetString(bytes.ToArray());
-    }
+    internal static Task<string?> ReadLineBoundedAsync(Stream stream, int maxBytes, Encoding encoding, CancellationToken token) =>
+        FileDock.Shared.HardwareProtocolShared.ReadLineBoundedAsync(
+            stream, maxBytes, encoding,
+            "Command exceeded maximum length.",
+            "Received more than one command line in a single read.",
+            token);
 }

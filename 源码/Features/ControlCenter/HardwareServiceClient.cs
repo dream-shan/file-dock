@@ -110,6 +110,11 @@ internal interface IHardwareServiceClient
     HardwareControlSnapshot ResetDefaults();
 }
 
+internal interface IBatchHardwareServiceClient : IHardwareServiceClient
+{
+    HardwareControlSnapshot ApplyBatch(int targetMode, bool? fanFullSpeed, IReadOnlyDictionary<uint, int> featureValues);
+}
+
 // Write replies carry the user-facing result, but the control channel always follows a
 // command with a plain READ whose reply has no message. Hold the last write text and fold
 // it into exactly one following read so the panel can replace "正在切换…" with the outcome.
@@ -134,24 +139,16 @@ internal sealed class HardwareWriteFeedback
 
 internal static class HardwareFeatureCatalog
 {
-    internal const int ModeQuiet = 1;
-    internal const int ModeBalance = 2;
-    internal const int ModePerformance = 3;
-    internal const int ModeCustom = 255;
-    internal const uint FeatureFanFullSpeed = 0x04020000;
+    internal const int ModeQuiet = FileDock.Shared.HardwareProtocolShared.ModeQuiet;
+    internal const int ModeBalance = FileDock.Shared.HardwareProtocolShared.ModeBalance;
+    internal const int ModePerformance = FileDock.Shared.HardwareProtocolShared.ModePerformance;
+    internal const int ModeCustom = FileDock.Shared.HardwareProtocolShared.ModeCustom;
+    internal const uint FeatureFanFullSpeed = FileDock.Shared.HardwareProtocolShared.FeatureFanFullSpeed;
 
     internal static readonly IReadOnlyDictionary<uint, (string Key, string Name, string Unit)> KnownFeatures =
-        new Dictionary<uint, (string, string, string)>
-        {
-            [0x0102FF00] = ("cpu-pl1", "CPU 长期功耗上限 (PL1/SPL)", "W"),
-            [0x0101FF00] = ("cpu-pl2", "CPU 短期功耗上限 (PL2/sPPT)", "W"),
-            [0x0103FF00] = ("cpu-peak", "CPU 峰值功耗上限 (fPPT)", "W"),
-            [0x0106FF00] = ("cpu-cross", "CPU 交叉负载功耗上限", "W"),
-            [0x0104FF00] = ("cpu-temp", "CPU 温度上限", "°C"),
-            [0x0202FF00] = ("gpu-ctgp", "GPU 可配置功耗上限 (cTGP)", "W"),
-            [0x0201FF00] = ("gpu-boost", "GPU 动态加速功耗", "W"),
-            [0x0203FF00] = ("gpu-temp", "GPU 温度上限", "°C")
-        };
+        FileDock.Shared.HardwareProtocolShared.OrderedFeatures.ToDictionary(
+            f => f.Id,
+            f => (f.Key, f.Name, f.Unit));
 
     internal static string ModeLabel(int? mode) => mode switch
     {
@@ -224,26 +221,10 @@ internal static class HardwareFeatureCatalog
     // The service escapes `\` as `\\` so a single-line reply stays unambiguous even
     // when a message mentions a Windows path. Undo exactly that doubling; any other
     // backslash is left untouched so plain text is never mangled.
-    internal static string Unescape(string? text)
-    {
-        if (string.IsNullOrEmpty(text) || text.IndexOf('\\') < 0) return text ?? "";
-        var sb = new StringBuilder(text.Length);
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c == '\\' && i + 1 < text.Length && text[i + 1] == '\\')
-            {
-                sb.Append('\\');
-                i++;
-                continue;
-            }
-            sb.Append(c);
-        }
-        return sb.ToString();
-    }
+    internal static string Unescape(string? text) => FileDock.Shared.HardwareProtocolShared.Unescape(text);
 }
 
-internal sealed class NamedPipeHardwareServiceClient : IHardwareServiceClient
+internal sealed class NamedPipeHardwareServiceClient : IBatchHardwareServiceClient
 {
     internal const string PipeName = "FileDock.HardwareControl.v1";
     internal const int MaxResponseBytes = 16 * 1024;
@@ -252,7 +233,7 @@ internal sealed class NamedPipeHardwareServiceClient : IHardwareServiceClient
     public HardwareControlSnapshot Read()
     {
         try { return HardwareFeatureCatalog.ParseResponse(Send("READ")); }
-        catch (TimeoutException) { return HardwareControlSnapshot.Unavailable("本机提权服务未安装、未响应或尚未更新到 6.2。"); }
+        catch (TimeoutException) { return HardwareControlSnapshot.Unavailable("本机提权服务未安装、未响应或版本过旧。"); }
         catch (InvalidOperationException ex) { return HardwareControlSnapshot.Unavailable(ex.Message); }
         catch (InvalidDataException ex) { return HardwareControlSnapshot.Unavailable(ex.Message); }
         catch (IOException ex) { return HardwareControlSnapshot.Unavailable(string.IsNullOrWhiteSpace(ex.Message) ? "无法连接到本机提权服务，请确认服务已更新并运行。" : ex.Message); }
@@ -265,6 +246,15 @@ internal sealed class NamedPipeHardwareServiceClient : IHardwareServiceClient
 
     public HardwareControlSnapshot SetFeature(uint featureId, int value) =>
         HardwareFeatureCatalog.ParseResponse(Send($"SET_FEATURE {featureId.ToString("X8", CultureInfo.InvariantCulture)} {value.ToString(CultureInfo.InvariantCulture)}"));
+
+    public HardwareControlSnapshot ApplyBatch(int targetMode, bool? fanFullSpeed, IReadOnlyDictionary<uint, int> featureValues)
+    {
+        int fanFlag = fanFullSpeed.HasValue ? (fanFullSpeed.Value ? 1 : 0) : -1;
+        string pairs = targetMode == HardwareFeatureCatalog.ModeCustom && featureValues.Count > 0
+            ? string.Join(",", featureValues.Select(p => $"{p.Key:X8}={p.Value.ToString(CultureInfo.InvariantCulture)}"))
+            : "-";
+        return HardwareFeatureCatalog.ParseResponse(Send($"APPLY_BATCH {targetMode.ToString(CultureInfo.InvariantCulture)} {fanFlag.ToString(CultureInfo.InvariantCulture)} {pairs}"));
+    }
 
     public HardwareControlSnapshot ResetDefaults() =>
         HardwareFeatureCatalog.ParseResponse(Send("RESET_DEFAULTS"));
@@ -316,31 +306,10 @@ internal sealed class NamedPipeHardwareServiceClient : IHardwareServiceClient
         }
     }
 
-    internal static async Task<string> ReadLineBoundedAsync(Stream stream, int maxBytes, CancellationToken cancellationToken)
-    {
-        // Block reads instead of one ReadAsync per byte; the service writes exactly
-        // one line per reply, so trailing data in the same block is a protocol error.
-        var block = new byte[256];
-        var bytes = new List<byte>(256);
-        int received = 0;
-        while (true)
-        {
-            int read = await stream.ReadAsync(block.AsMemory(), cancellationToken).ConfigureAwait(false);
-            if (read == 0) break;
-            int end = Array.IndexOf(block, (byte)'\n', 0, read);
-            int take = end < 0 ? read : end;
-            for (int index = 0; index < take; index++)
-            {
-                if (++received > maxBytes)
-                    throw new InvalidDataException("提权服务返回数据超过允许上限。");
-                byte value = block[index];
-                if (value == (byte)'\r') continue;
-                bytes.Add(value);
-            }
-            if (end < 0) continue;
-            if (end + 1 < read) throw new InvalidDataException("提权服务一次返回了多行数据。");
-            break;
-        }
-        return Utf8.GetString(bytes.ToArray());
-    }
+    internal static async Task<string> ReadLineBoundedAsync(Stream stream, int maxBytes, CancellationToken cancellationToken) =>
+        await FileDock.Shared.HardwareProtocolShared.ReadLineBoundedAsync(
+            stream, maxBytes, Utf8,
+            "提权服务返回数据超过允许上限。",
+            "提权服务一次返回了多行数据。",
+            cancellationToken).ConfigureAwait(false) ?? "";
 }

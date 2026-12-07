@@ -103,6 +103,32 @@ internal static partial class NativeMethods
         }
         return current==IntPtr.Zero ? false : null;
     }
+    internal static bool? IsRectOccupiedByOtherWindow(System.Drawing.Rectangle bounds, IntPtr ignorePrimary, IntPtr ignoreSecondary = default, bool includeOwnProcess = false)
+    {
+        if (bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top) return null;
+        static bool Intersects(System.Drawing.Rectangle a, WindowRect b) =>
+            Math.Min(a.Right, b.Right) > Math.Max(a.Left, b.Left) && Math.Min(a.Bottom, b.Bottom) > Math.Max(a.Top, b.Top);
+        var seen = new HashSet<IntPtr>();
+        IntPtr current = GetTopWindow(IntPtr.Zero);
+        for (int i = 0; current != IntPtr.Zero && i < 1024; i++)
+        {
+            if (!seen.Add(current)) return null;
+            if (current != ignorePrimary && current != ignoreSecondary &&
+                (ignorePrimary == IntPtr.Zero || GetWindow(current, 4) != ignorePrimary) &&
+                IsDesktopBlocker(current, includeOwnProcess) && FrameBounds(current, out var r) &&
+                Intersects(bounds, r))
+                return true;
+            current = GetWindow(current, 2); // GW_HWNDNEXT
+        }
+        return current == IntPtr.Zero ? false : null;
+    }
+    internal static bool IsFullscreenOnScreenBounds(IntPtr foreground, System.Drawing.Rectangle screenBounds)
+    {
+        if (foreground == IntPtr.Zero || !IsDesktopBlocker(foreground)) return false;
+        if (!FrameBounds(foreground, out var r)) return false;
+        return r.Left <= screenBounds.Left + 2 && r.Top <= screenBounds.Top + 2 &&
+               r.Right >= screenBounds.Right - 2 && r.Bottom >= screenBounds.Bottom - 2;
+    }
     internal static bool? IsPanelOccluded(IntPtr panel, bool includeOwnProcess = false)
     {
         if (!FrameBounds(panel, out var bounds)) return null;

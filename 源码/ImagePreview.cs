@@ -35,9 +35,10 @@ internal static class ImageLoader
 {
     private record Cached(string Key, BitmapSource? Image);
     private static readonly LinkedList<Cached> Cache = new();
+    private static readonly Dictionary<string, LinkedListNode<Cached>> CacheIndex = new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim Workers = new(2);
     private static int _cacheGeneration;
-    internal static void InvalidateThumbnails() { lock (Cache) { Cache.Clear(); ++_cacheGeneration; } }
+    internal static void InvalidateThumbnails() { lock (Cache) { Cache.Clear(); CacheIndex.Clear(); ++_cacheGeneration; } }
     internal static int CacheCount { get { lock (Cache) return Cache.Count; } }
 
     internal static async Task<BitmapSource?> LoadAsync(string path, bool preview, CancellationToken token,
@@ -47,10 +48,10 @@ internal static class ImageLoader
         // 先做一次不占解码槽位的缓存探测：命中时直接返回，避免缩略图排在一次解码之后。
         if (!preview)
         {
-            var hit = await Task.Run(() => ProbeCache(path, generation), token);
+            var hit = await Task.Run(() => ProbeCache(path, generation), token).ConfigureAwait(false);
             if (hit != null) return hit;
         }
-        await Workers.WaitAsync(token);
+        await Workers.WaitAsync(token).ConfigureAwait(false);
         try
         {
             return await Task.Run(() =>
@@ -60,6 +61,7 @@ internal static class ImageLoader
                 {
                     string? key = KeyFor(path);
                     if (key == null) return null;
+                    if (!preview && TryGetCachedByKey(key, generation) is { } secondHit) return secondHit;
                     BitmapSource? result = null;
                     try
                     {
@@ -87,11 +89,34 @@ internal static class ImageLoader
                     catch (Exception ex) when (ex is IOException or NotSupportedException or ArgumentException or System.Runtime.InteropServices.COMException or InvalidOperationException) { }
                     token.ThrowIfCancellationRequested();
                     // 解码失败（临时占用/损坏）不写入缓存，否则同一路径会一直命中空结果。
-                    if (!preview && result != null) lock (Cache) { if (generation != _cacheGeneration) return result; Cache.AddFirst(new Cached(key, result)); while (Cache.Count > 64) Cache.RemoveLast(); }
+                    if (!preview && result != null)
+                    {
+                        lock (Cache)
+                        {
+                            if (generation != _cacheGeneration) return result;
+                            if (CacheIndex.TryGetValue(key, out var existing))
+                            {
+                                Cache.Remove(existing);
+                                existing.Value = new Cached(key, result);
+                                Cache.AddFirst(existing);
+                            }
+                            else
+                            {
+                                var node = new LinkedListNode<Cached>(new Cached(key, result));
+                                Cache.AddFirst(node);
+                                CacheIndex[key] = node;
+                                while (Cache.Count > 64 && Cache.Last is { } oldest)
+                                {
+                                    Cache.RemoveLast();
+                                    CacheIndex.Remove(oldest.Value.Key);
+                                }
+                            }
+                        }
+                    }
                     return result;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
-            }, token);
+            }, token).ConfigureAwait(false);
         }
         finally { Workers.Release(); }
     }
@@ -110,16 +135,21 @@ internal static class ImageLoader
     private static BitmapSource? ProbeCache(string path, int generation)
     {
         string? key = KeyFor(path);
-        if (key == null) return null;
+        return key == null ? null : TryGetCachedByKey(key, generation);
+    }
+
+    private static BitmapSource? TryGetCachedByKey(string key, int generation)
+    {
         lock (Cache)
         {
             if (generation != _cacheGeneration) return null;
-            for (var node = Cache.First; node != null; node = node.Next)
-                if (node.Value.Key == key)
-                {
-                    if (node.Value.Image == null) return null;
-                    var item = node.Value; Cache.Remove(node); Cache.AddFirst(item); return item.Image;
-                }
+            if (CacheIndex.TryGetValue(key, out var node))
+            {
+                if (node.Value.Image == null) return null;
+                Cache.Remove(node);
+                Cache.AddFirst(node);
+                return node.Value.Image;
+            }
         }
         return null;
     }
@@ -208,10 +238,11 @@ public sealed class EntryThumbnail : Grid
         // 矢量图（如 .svg）无法经 WIC 解码，保持图标即可，不发起缩略图请求。
         if (entry.Kind != "图片" || !ImageFormats.IsBitmap(entry.Path)) return;
         var thumbnail = _thumbnailRequest = new CancellationTokenSource();
+        var token = thumbnail.Token;
         try
         {
-            var bitmap = await ImageLoader.LoadAsync(entry.Path, false, thumbnail.Token);
-            if (thumbnail.IsCancellationRequested || !IsVisible || !ReferenceEquals(DataContext, entry)) return;
+            var bitmap = await ImageLoader.LoadAsync(entry.Path, false, token);
+            if (token.IsCancellationRequested || !ReferenceEquals(_thumbnailRequest, thumbnail) || !IsVisible || !ReferenceEquals(DataContext, entry)) return;
             _image.Source = bitmap;
             _glyph.Visibility = bitmap == null ? Visibility.Visible : Visibility.Collapsed;
         }

@@ -15,7 +15,7 @@ internal sealed record WifiAdapter(Guid Id,string Name,bool? Enabled,bool Blocke
     internal string Status=>Enabled switch
     {
         false=>Blocked?"硬件已禁用":"已关闭", null=>"开关状态未知",
-        _=>Link switch{1=>NetworkName??"已连接", 3=>"正在断开", 5 or 6 or 7=>"正在连接", _=>"未连接"}
+        _=>Link switch{1=>string.IsNullOrWhiteSpace(NetworkName)?"已连接":NetworkName, 3=>"正在断开", 5 or 6 or 7=>"正在连接", _=>"未连接"}
     };
 }
 
@@ -102,7 +102,10 @@ internal sealed class NativeWifi:IDisposable
                 NetworkConnectivityLevel.InternetAccess=>"可访问互联网",NetworkConnectivityLevel.ConstrainedInternetAccess=>"互联网访问受限",
                 NetworkConnectivityLevel.LocalAccess=>"仅本地连接",_=>"未检测到互联网"
             };
-            return(profile.WlanConnectionProfileDetails?.GetConnectedSsid(),connectivity);
+            string? ssid=profile.WlanConnectionProfileDetails?.GetConnectedSsid();
+            if(string.IsNullOrWhiteSpace(ssid))ssid=profile.ProfileName;
+            if(string.IsNullOrWhiteSpace(ssid))ssid=null;
+            return(ssid,connectivity);
         }
         catch(Exception){return(null,null);}
     }
@@ -298,10 +301,11 @@ internal sealed class NativeWifi:IDisposable
         // in-flight callbacks and would deadlock against itself.
         if(_registered&&!_handle.IsInvalid&&!_handle.IsClosed)
         {
-            try{Native.WlanRegisterNotification(_handle,8,false,null,IntPtr.Zero,IntPtr.Zero,out _);}catch(Exception){}
+            try{Native.WlanRegisterNotification(_handle,0,false,null,IntPtr.Zero,IntPtr.Zero,out _);}catch(Exception){}
             _registered=false;
         }
         _handle.Dispose();
+        _handle.NotificationCallback=null;
         GC.KeepAlive(_callback);
     }
 

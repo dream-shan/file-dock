@@ -110,6 +110,7 @@ internal sealed class GpuEngineMetrics : IDisposable
         foreach (var reading in readings)
         {
             if (reading.Status > 1 || !double.IsFinite(reading.Percent) || reading.Percent < 0) continue;
+            if (!reading.Instance.Contains(adapter, StringComparison.OrdinalIgnoreCase)) continue;
             var match = InstancePattern.Match(reading.Instance);
             if (!match.Success) continue;
             string identity = "luid_0x" + match.Groups[1].Value + "_0x" + match.Groups[2].Value;
@@ -264,7 +265,15 @@ internal sealed class GpuEngineMetrics : IDisposable
             D3DKMTCloseAdapter(ref open.Handle);
         }
     }
+    ~GpuEngineMetrics() => ReleaseNative();
+
     public void Dispose()
+    {
+        ReleaseNative();
+        GC.SuppressFinalize(this);
+    }
+
+    private void ReleaseNative()
     {
         if (_query != IntPtr.Zero) PdhCloseQuery(_query);
         if (_buffer != IntPtr.Zero) Marshal.FreeHGlobal(_buffer);

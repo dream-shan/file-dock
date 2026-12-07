@@ -73,6 +73,19 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
 
     public void ApplyFeatureValues(IReadOnlyDictionary<uint, int> featureValues, int targetMode, bool? fanFullSpeed)
     {
+        if (_service is IBatchHardwareServiceClient batchClient)
+        {
+            try
+            {
+                _writeFeedback.Record(batchClient.ApplyBatch(targetMode, fanFullSpeed, featureValues));
+                return;
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("不支持的硬件控制命令", StringComparison.Ordinal))
+            {
+                // Older installed service version does not recognize APPLY_BATCH; fall back to legacy sequence.
+            }
+        }
+
         var current = _service.Read();
         if (!current.Ready)
             throw new InvalidOperationException(current.Message ?? "本机提权服务未就绪。");
@@ -183,13 +196,14 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
         var found = new List<string>();
         try
         {
-            var scope = new ManagementScope(@"\\.\root\wmi");
+            var scope = new ManagementScope(@"\\.\root\wmi", new ConnectionOptions { Timeout = TimeSpan.FromSeconds(4) });
             scope.Connect();
+            var getOptions = new ObjectGetOptions(null, TimeSpan.FromSeconds(4), false);
             foreach (string name in KnownVendorWmiClasses)
             {
                 try
                 {
-                    using var cls = new ManagementClass(scope, new ManagementPath(name), new ObjectGetOptions());
+                    using var cls = new ManagementClass(scope, new ManagementPath(name), getOptions);
                     cls.Get();
                     found.Add(name);
                 }
@@ -207,7 +221,8 @@ internal sealed class WindowsHardwareBackend : IHardwareBackend
     {
         try
         {
-            using var searcher = new ManagementObjectSearcher(scope, query);
+            using var searcher = new ManagementObjectSearcher(new ManagementScope(scope), new ObjectQuery(query),
+                new System.Management.EnumerationOptions { Timeout = TimeSpan.FromSeconds(4) });
             using var results = searcher.Get();
             foreach (ManagementBaseObject obj in results)
             {

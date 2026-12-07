@@ -62,6 +62,7 @@ $target = $null
 $wasRunning = $false
 $serviceName = 'FileDockTemperature'
 $filesModified = $false
+$serviceCreated = $false
 
 try {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -111,19 +112,34 @@ try {
         throw '授权绑定的主程序文件名必须为 FileDock.exe。'
     }
 
-    # The service trusts the recorded path plus SHA-256. A linked client file could be
-    # retargeted after installation, so refuse it; a linked parent directory is worth
-    # surfacing because the bound binary can be swapped without touching the binding.
+    # The service trusts the recorded path plus SHA-256. Assert-NoReparsePoint above already
+    # blocks symlinked/junctioned files and ancestor directories. Surface a warning when the
+    # bound directory is writable by non-admin principals so users know how to harden it.
     if ($resolvedClient) {
-        $clientItem = Get-Item -LiteralPath $resolvedClient -Force
-        if ($clientItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "主程序文件是符号链接，授权绑定不可靠，已停止安装：$resolvedClient"
-        }
         $clientDirectory = Split-Path -Path $resolvedClient -Parent
-        $clientDirectoryItem = Get-Item -LiteralPath $clientDirectory -Force -ErrorAction SilentlyContinue
-        if ($clientDirectoryItem -and ($clientDirectoryItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Write-Warning "主程序所在目录是符号链接或目录联接，安装后若链接目标被替换，硬件控制会因校验和不一致而失效：$clientDirectory"
-        }
+        try {
+            $clientAcl = Get-Acl -LiteralPath $clientDirectory
+            $nonAdminSids = @('S-1-5-32-545', 'S-1-1-0', 'S-1-5-11')
+            $writeMask = [Security.AccessControl.FileSystemRights]::Write -bor
+                         [Security.AccessControl.FileSystemRights]::Modify -bor
+                         [Security.AccessControl.FileSystemRights]::FullControl -bor
+                         [Security.AccessControl.FileSystemRights]::TakeOwnership -bor
+                         [Security.AccessControl.FileSystemRights]::ChangePermissions
+            $writableByNonAdmin = $false
+            foreach ($rule in $clientAcl.Access) {
+                if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+                try {
+                    $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+                    if ($nonAdminSids -contains $sid -and (($rule.FileSystemRights -band $writeMask) -ne 0)) {
+                        $writableByNonAdmin = $true
+                        break
+                    }
+                } catch { }
+            }
+            if ($writableByNonAdmin) {
+                Write-Warning "主程序所在目录允许普通用户写入：$clientDirectory。建议将 FileDock.exe 部署到仅管理员可写的目录以进一步加固硬件控制边界。"
+            }
+        } catch { }
     }
 
     $target = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FileDockTemperature'
@@ -207,6 +223,7 @@ try {
 
     if (!$existing) {
         New-Service -Name $serviceName -BinaryPathName ('"' + $exe + '"') -DisplayName $serviceDisplayName -StartupType Automatic -Description $serviceDescription | Out-Null
+        $serviceCreated = $true
     } else {
         Set-Service $serviceName -StartupType Automatic -DisplayName $serviceDisplayName
         & sc.exe description $serviceName $serviceDescription | Out-Null
@@ -226,7 +243,18 @@ try {
 } catch {
     $failure = $_
     $rollbackError = $null
-    if ($filesModified -and $backupDir -and $target -and (Test-Path -LiteralPath $backupDir)) {
+    if ($serviceCreated) {
+        try {
+            $createdSvc = Get-Service $serviceName -ErrorAction SilentlyContinue
+            if ($createdSvc -and $createdSvc.Status -ne 'Stopped') {
+                Stop-Service $serviceName -ErrorAction SilentlyContinue
+                $createdSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
+            }
+            & sc.exe delete $serviceName | Out-Null
+        } catch {
+            $rollbackError = $_
+        }
+    } elseif ($filesModified -and $backupDir -and $target -and (Test-Path -LiteralPath $backupDir)) {
         try {
             $rollbackService = Get-CimInstance Win32_Service -Filter "Name='FileDockTemperature'" -ErrorAction SilentlyContinue
             if ($rollbackService -and $rollbackService.State -ne 'Stopped') {

@@ -77,6 +77,8 @@ internal static partial class NativeMethods
         SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x0013 | KeepOwnerOrder);
     internal static bool RaisePanelWithoutActivation(IntPtr window, bool topmost) =>
         SetWindowPos(window, topmost ? new IntPtr(-1) : IntPtr.Zero, 0, 0, 0, 0, 0x0013 | KeepOwnerOrder);
+    internal static bool MoveWindowPhysical(IntPtr window, int x, int y) =>
+        SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, 0x0015); // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
     [DllImport("gdi32.dll")] private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr region);
     [DllImport("user32.dll")] private static extern int SetWindowRgn(IntPtr window, IntPtr region, bool redraw);

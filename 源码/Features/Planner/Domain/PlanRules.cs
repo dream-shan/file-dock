@@ -28,8 +28,9 @@ internal static class PlanRules
     }
     internal const DayOfWeek WEEK_START=DayOfWeek.Monday;
     internal static readonly string[] Names={"长期","本月","本周","今天"};
-    internal static DateTime Today=>DateTime.Today;
-    internal static DateTimeOffset Now=>DateTimeOffset.Now;
+    internal static TimeProvider Clock { get; set; } = TimeProvider.System;
+    internal static DateTime Today=>Clock.GetLocalNow().Date;
+    internal static DateTimeOffset Now=>Clock.GetLocalNow();
     internal static DateTime Week(DateTime d)=>d.Date.AddDays(-((int)d.DayOfWeek-(int)WEEK_START+7)%7);
     internal static string? Period(int level,DateTime date)=>level switch{0=>null,1=>date.ToString("yyyy-MM",CultureInfo.InvariantCulture),2=>Week(date).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),_=>date.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)};
     internal static void AssignPeriod(PlanItem p,int level,DateTime date){p.Level=level;p.ScopePeriod=Period(level,date);p.Date=Start(p);}

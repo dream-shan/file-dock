@@ -44,13 +44,26 @@ public partial class MainWindow
             // WindowPicker first hides its overlay, then resolves the window under the cursor.
             // Read the target before showing the dock, which may occupy that same location.
             var identity = AppShortcutTarget.Read(window);
-            ShowPanel(activate: true, reposition: false);
-            if (IsVisible)
+            if (IsDock2Active && !App.IsSelfTest)
             {
+                if (_dockDialogWindow != null)
+                {
+                    if (!_dockDialogWindow.IsVisible) _dockDialogWindow.Show();
+                    _dockDialogWindow.Activate();
+                }
                 if (focus is { IsVisible: true, IsEnabled: true }) focus.Focus();
                 else dialog.FocusInitial();
             }
-            else QueueDockRaise();
+            else
+            {
+                ShowPanel(activate: true, reposition: false);
+                if (IsVisible)
+                {
+                    if (focus is { IsVisible: true, IsEnabled: true }) focus.Focus();
+                    else dialog.FocusInitial();
+                }
+                else QueueDockRaise();
+            }
 
             if (identity is { } app) selected(app.Name, app.Path, window);
             else if (window != IntPtr.Zero && dialog is AppShortcutCatalogDialog catalog)
@@ -72,7 +85,10 @@ public partial class MainWindow
 
         try
         {
-            CollapsePanelCore(manual: false);
+            if (IsDock2Active && !App.IsSelfTest)
+                _dockDialogWindow?.Hide();
+            else
+                CollapsePanelCore(manual: false);
             _dock?.Hide();
             picker.Show();
         }
@@ -113,21 +129,58 @@ internal static class AppShortcutTarget
         if (window == IntPtr.Zero || !PinNative.IsWindowVisible(window) ||
             new PinNative().Inspect(window) is not { } target) return null;
 
-        using var process = OpenProcess(0x1000, false, target.Process); // PROCESS_QUERY_LIMITED_INFORMATION
-        if (process.IsInvalid) return null;
-        var path = new StringBuilder(32768);
-        uint length = (uint)path.Capacity;
-        if (!QueryFullProcessImageName(process, 0, path, ref length)) return null;
+        string? executable = QueryProcessImagePath(target.Process);
+        if (executable == null) return null;
         if (PinNative.GetWindowThreadProcessId(window, out uint current) != target.Thread ||
             current != target.Process || !PinNative.IsWindowVisible(window)) return null;
 
-        string executable = path.ToString();
         if (!Path.IsPathFullyQualified(executable)) return null;
         string name = Path.GetFileNameWithoutExtension(executable);
         // Hosted Store windows can share this frame process across unrelated apps.
         if (string.IsNullOrWhiteSpace(name) || target.ClassName == "ApplicationFrameWindow" &&
             string.Equals(name, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase)) return null;
         return (name, executable);
+    }
+
+    // Lightweight foreground image lookup for the low-level keyboard hook / foreground
+    // prewarm path: never calls GetWindowText (cross-process WM_GETTEXT), which can stall
+    // on briefly hung windows and trigger Windows' LowLevelHooksTimeout silent unhook.
+    internal static string? ReadImagePathFast(IntPtr window, uint expectedProcess, uint expectedThread)
+    {
+        if (window == IntPtr.Zero || expectedProcess == 0 || expectedThread == 0 || !PinNative.IsWindowVisible(window))
+            return null;
+        string? executable = QueryProcessImagePath(expectedProcess);
+        if (executable == null) return null;
+        if (PinNative.GetWindowThreadProcessId(window, out uint current) != expectedThread ||
+            current != expectedProcess || !PinNative.IsWindowVisible(window)) return null;
+        if (!Path.IsPathFullyQualified(executable)) return null;
+        string name = Path.GetFileNameWithoutExtension(executable);
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        if (string.Equals(name, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+        {
+            var className = new StringBuilder(64);
+            if (GetClassName(window, className, className.Capacity) > 0 &&
+                string.Equals(className.ToString(), "ApplicationFrameWindow", StringComparison.Ordinal))
+                return null;
+        }
+        return executable;
+    }
+
+    private static string? QueryProcessImagePath(uint processId)
+    {
+        using var process = OpenProcess(0x1000, false, processId); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process.IsInvalid) return null;
+        int capacity = 512;
+        while (capacity <= 32768)
+        {
+            var path = new StringBuilder(capacity);
+            uint length = (uint)path.Capacity;
+            if (QueryFullProcessImageName(process, 0, path, ref length))
+                return path.ToString(0, (int)length);
+            if (Marshal.GetLastWin32Error() != 122 || capacity == 32768) return null;
+            capacity = Math.Min(capacity * 4, 32768);
+        }
+        return null;
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -137,4 +190,7 @@ internal static class AppShortcutTarget
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool QueryFullProcessImageName(
         SafeProcessHandle process, uint flags, StringBuilder imageName, ref uint length);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetClassNameW")]
+    private static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
 }

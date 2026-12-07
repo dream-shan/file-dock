@@ -60,6 +60,7 @@ public partial class MainWindow
     private void ApplyNativeTheme()
     {
         _dock?.ApplyTheme(IsDarkTheme);
+        _dockShell?.ApplyTheme(IsDarkTheme);
         if (_tray?.ContextMenuStrip is Forms.ContextMenuStrip menu) ThemeMenus.Apply(menu, IsDarkTheme);
     }
 

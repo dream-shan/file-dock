@@ -100,6 +100,16 @@ internal static class TemperatureIsolationVerification
                 "A missing sensor is reported separately from a pipe failure");
             value = 67; now += 1000; sampler.Poll(); await sampler.Pending.WaitAsync(Limit);
             check(sampler.ReadCached().Value == 67, "Missing sensors are retried at the normal sampling interval");
+            value = null;
+            for (int empty = 0; empty < 5; empty++)
+            {
+                now += 1000; sampler.Poll(); await sampler.Pending.WaitAsync(Limit);
+            }
+            int afterEmptyBurst = calls;
+            now += 1000; sampler.Poll();
+            check(calls == afterEmptyBurst, "Sustained missing sensors back off from 1s polling to avoid idle pipe churn");
+            now += 4000; sampler.Poll(); await sampler.Pending.WaitAsync(Limit);
+            check(calls == afterEmptyBurst + 1, "Sustained missing sensors retry at the 5s backoff boundary");
             sampler.SetActive(false); now += 100000; sampler.Poll();
             check(sampler.ReadCached().Value == null && sampler.Pending.IsCompleted,
                 "Hidden temperature cache clears old readings and owns no background retry timer");

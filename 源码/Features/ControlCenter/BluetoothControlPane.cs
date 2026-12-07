@@ -39,6 +39,9 @@ internal sealed class BluetoothControlPane:IDisposable
 
     internal WirelessTile Tile{get;}
     internal StackPanel Details{get;}
+    internal WirelessQuickState CurrentState{get;private set;}=new(null,false,false,"未读取",null);
+    internal event Action<WirelessQuickState>? QuickStateChanged;
+    internal void Toggle()=>_ = ToggleAsync();
 
     internal void SetActive(bool active)
     {
@@ -158,7 +161,10 @@ internal sealed class BluetoothControlPane:IDisposable
         int connected=_paired.Count(d=>d.Connected==true);
         // _paired is cleared whenever the details pane closes, and the tile is only
         // visible while it is closed, so a "已连接 N 台" summary could never render.
-        Tile.Render(state,_scope.Active&&!_scope.Busy&&radio?.Switchable==true,radio?.On,_scope.Message);
+        bool canToggle=_scope.Active&&!_scope.Busy&&radio?.Switchable==true;
+        Tile.Render(state,canToggle,radio?.On,_scope.Message);
+        CurrentState=new WirelessQuickState(radio?.On,connected>0,canToggle,state,_scope.Message??state);
+        QuickStateChanged?.Invoke(CurrentState);
         if(_scope.Message!=null&&_detailsLifetime==null)Tile.ToolTip=_scope.Message;else Tile.ClearValue(FrameworkElement.ToolTipProperty);
         _status.Text=state;
         _message.Text=_scope.Busy?"正在处理…":_scope.Message??"";

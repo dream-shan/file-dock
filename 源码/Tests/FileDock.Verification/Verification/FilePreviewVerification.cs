@@ -26,8 +26,11 @@ internal static class FilePreviewVerification
         check(FilePreviewReader.Kind("SAMPLE.PDF") == PreviewKind.Pdf && FilePreviewReader.Kind("run.exe") == PreviewKind.Unsupported,
             "Preview routes PDF and unsupported file types without launching them");
         check(FilePreviewReader.IsExecutableScript("deploy.bat") && FilePreviewReader.IsExecutableScript("setup.CMD") &&
-              FilePreviewReader.IsExecutableScript("script.ps1") && !FilePreviewReader.IsExecutableScript("notes.txt"),
-            "Preview identifies executable scripts to prevent accidental shell execution");
+              FilePreviewReader.IsExecutableScript("script.ps1") && FilePreviewReader.IsExecutableScript("tool.py") &&
+              FilePreviewReader.IsExecutableScript("run.sh") && FilePreviewReader.IsExecutableScript("installer.msi") &&
+              FilePreviewReader.IsExecutableScript("app.lnk") && FilePreviewReader.IsExecutableScript("binary.exe") &&
+              !FilePreviewReader.IsExecutableScript("notes.txt"),
+            "Preview identifies executable scripts and binaries to prevent accidental shell execution");
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         bool stopped = false;

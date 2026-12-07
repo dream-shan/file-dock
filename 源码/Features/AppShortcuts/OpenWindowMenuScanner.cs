@@ -61,54 +61,18 @@ internal static class OpenWindowMenuScanner
 
     internal static async Task<OpenWindowMenuScanResult> ScanAsync(int excludedPid, CancellationToken token)
     {
-        token.ThrowIfCancellationRequested();
-        var start = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("无法定位菜单读取程序。"))
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            StandardOutputEncoding = Encoding.UTF8
-        };
-        if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(typeof(OpenWindowMenuScanner).Assembly.Location);
-        start.ArgumentList.Add(WorkerArgument);
-        start.ArgumentList.Add(excludedPid.ToString(CultureInfo.InvariantCulture));
-
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(12));
-        using var worker = Process.Start(start) ?? throw new InvalidOperationException("无法启动批量窗口菜单读取程序。");
-        Task<string>? output = null;
-        try
-        {
-            output = worker.StandardOutput.ReadToEndAsync();
-            await worker.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
-            deadline.Token.ThrowIfCancellationRequested();
-            if (worker.ExitCode != 0)
-                throw new InvalidOperationException("批量读取打开窗口菜单未能完成。");
-            return JsonSerializer.Deserialize<OpenWindowMenuScanResult>(await output.ConfigureAwait(false))
-                ?? new OpenWindowMenuScanResult();
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        {
-            throw new TimeoutException("批量读取打开窗口菜单超时。");
-        }
-        finally
-        {
-            if (!worker.HasExited)
-            {
-                try { worker.Kill(); }
-                catch (InvalidOperationException) when (worker.HasExited) { }
-                catch (Win32Exception) { }
-                catch (NotSupportedException) { }
-            }
-            // Observe the abandoned read so a killed child cannot surface later as
-            // an unobserved task exception.
-            if (output != null)
-            {
-                try { await output.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
-                catch { }
-            }
-        }
+        var run = await WorkerProcessRunner.RunAsync(
+            WorkerArgument,
+            [excludedPid.ToString(CultureInfo.InvariantCulture)],
+            TimeSpan.FromSeconds(12),
+            "批量读取打开窗口菜单超时。",
+            "无法启动批量窗口菜单读取程序。",
+            "open-window-menu-worker",
+            token).ConfigureAwait(false);
+        if (run.ExitCode != 0)
+            throw new InvalidOperationException("批量读取打开窗口菜单未能完成。");
+        return JsonSerializer.Deserialize<OpenWindowMenuScanResult>(run.StdOut)
+            ?? new OpenWindowMenuScanResult();
     }
 
     internal static bool TryRunWorker(string[] args)
@@ -316,16 +280,7 @@ internal static class OpenWindowMenuScanner
         PinNative.GetWindowThreadProcessId(candidate.Handle, out uint pid) == candidate.Thread &&
         pid == candidate.Pid && PinNative.IsWindowVisible(candidate.Handle);
 
-    private static string? QueryProcessPath(uint pid)
-    {
-        using var process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-        if (process.IsInvalid) return null;
-        var buffer = new StringBuilder(32768);
-        uint size = (uint)buffer.Capacity;
-        if (!QueryFullProcessImageName(process, 0, buffer, ref size)) return null;
-        string path = buffer.ToString();
-        return Path.IsPathFullyQualified(path) ? path : null;
-    }
+    private static string? QueryProcessPath(uint pid) => WorkerProcessRunner.QueryProcessImagePath(pid);
 
     private static string ReadClassName(IntPtr hwnd)
     {
@@ -357,7 +312,4 @@ internal static class OpenWindowMenuScanner
     [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int maxCount);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
-    [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(
-        SafeProcessHandle process, uint flags, StringBuilder path, ref uint length);
 }

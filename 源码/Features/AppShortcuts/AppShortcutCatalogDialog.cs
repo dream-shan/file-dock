@@ -32,6 +32,7 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
     private readonly TextBlock _status = Ui.Text("");
     private readonly ComboBox _software = new() { MinHeight = 34, MaxDropDownHeight = 220 };
     private readonly TextBox _search = Field("搜索软件快捷键", 256);
+    private readonly System.Windows.Threading.DispatcherTimer _searchDebounce;
     private readonly ScrollViewer _scroll;
     private AppShortcutGroup? _group;
     private Func<bool>? _hasDraft;
@@ -88,9 +89,27 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
                 }
             }
         };
+        _searchDebounce = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Normal)
+        {
+            Interval = TimeSpan.FromMilliseconds(120)
+        };
+        _searchDebounce.Tick += (_, _) =>
+        {
+            _searchDebounce.Stop();
+            if (!_closed) RenderResults();
+        };
         _search.TextChanged += (_,_) => {
             _page = 0;
-            RenderResults();
+            if (App.IsSelfTest || _search.Text.Length == 0)
+            {
+                _searchDebounce.Stop();
+                RenderResults();
+            }
+            else
+            {
+                _searchDebounce.Stop();
+                _searchDebounce.Start();
+            }
         };
         _status.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
         AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
@@ -231,13 +250,8 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
     {
         _results.Children.Clear();
         var query = _search.Text.Trim();
-        int total = 0;
-        var rows = new List<CatalogRow>(PageSize);
-        foreach (var row in CatalogRows(query))
-        {
-            if (total / PageSize == _page) rows.Add(row);
-            total++;
-        }
+        var allRows = CatalogRows(query).ToList();
+        int total = allRows.Count;
         if (total == 0)
         {
             _results.Children.Add(Ui.Text(query.Length != 0 ? "没有匹配的记录。" :
@@ -248,12 +262,10 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
         }
 
         int pages = (total + PageSize - 1) / PageSize;
-        if (_page >= pages)
-        {
-            _page = pages - 1;
-            RenderResults();
-            return;
-        }
+        if (_page >= pages) _page = pages - 1;
+        int start = _page * PageSize;
+        int count = Math.Min(PageSize, total - start);
+        var rows = allRows.GetRange(start, count);
         if (pages > 1)
         {
             var paging = new WrapPanel();
@@ -756,6 +768,7 @@ internal sealed partial class AppShortcutCatalogDialog : IModuleDialog
     public void OnClosed()
     {
         _closed = true;
+        _searchDebounce.Stop();
         _importCancellation?.Cancel();
         _discoveryCancellation?.Cancel();
         _openWindowsCancellation?.Cancel();

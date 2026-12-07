@@ -39,7 +39,7 @@ public partial class MainWindow
     {
         _controlCenter?.SetPaused(MemoryPaused||_quitting);
         if (_performanceTimer == null || _performanceDisposed) return;
-        bool active = IsVisible && IsPerformancePage && !_quitting && !MemoryPaused && (!App.IsSelfTest || _testPerformanceEnabled);
+        bool active = ((IsVisible && IsPerformancePage) || _dockPopoverPerfActive) && !_quitting && !MemoryPaused && (!App.IsSelfTest || _testPerformanceEnabled);
         if (_performanceActive == active) { UpdateMemoryActivity(); return; }
         _performanceActive = active; ++_performanceGeneration;
         _temperatureSampler.SetActive(active);
@@ -72,16 +72,20 @@ public partial class MainWindow
             var snapshot = await _performanceWorker;
             if (!_performanceActive || _performanceDisposed || generation != _performanceGeneration) return;
             LastPerformanceSnapshot = snapshot;
-            CpuCard.Set(snapshot.CpuLoad, "", snapshot.CpuTemperature, true);
-            CpuCard.ToolTip = snapshot.TemperatureStatus;
-            GpuCard.Set(snapshot.GpuLoad, "", snapshot.GpuTemperature, true);
-            GpuCard.ToolTip = snapshot.GpuUsageStatus;
+            _dockShell?.NotifyPerformanceSnapshot(snapshot);
             ApplyMemoryReading(new MemoryReading(snapshot.MemoryUsed,snapshot.MemoryTotal));
-            VramCard.Set(Percent(snapshot.VramUsed, snapshot.VramTotal), Capacity(snapshot.VramUsed, snapshot.VramTotal));
-            NetworkDownload.Text = "↓ " + FormatRate(snapshot.Download);
-            NetworkUpload.Text = "↑ " + FormatRate(snapshot.Upload);
-            NetworkBar.ToolTip = "活动物理网络接口实时收发：" + snapshot.NetworkName + "\n仅统计已有流量，不主动测速";
-            PerformanceHint.Text = "实时更新 · 1 秒";
+            if (IsVisible || !IsDock2Active || App.IsSelfTest)
+            {
+                CpuCard.Set(snapshot.CpuLoad, "", snapshot.CpuTemperature, true);
+                CpuCard.ToolTip = snapshot.TemperatureStatus;
+                GpuCard.Set(snapshot.GpuLoad, "", snapshot.GpuTemperature, true);
+                GpuCard.ToolTip = snapshot.GpuUsageStatus;
+                VramCard.Set(Percent(snapshot.VramUsed, snapshot.VramTotal), Capacity(snapshot.VramUsed, snapshot.VramTotal));
+                NetworkDownload.Text = "↓ " + FormatRate(snapshot.Download);
+                NetworkUpload.Text = "↑ " + FormatRate(snapshot.Upload);
+                NetworkBar.ToolTip = "活动物理网络接口实时收发：" + snapshot.NetworkName + "\n仅统计已有流量，不主动测速";
+                PerformanceHint.Text = "实时更新 · 1 秒";
+            }
         }
         catch (Exception ex)
         {

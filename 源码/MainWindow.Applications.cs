@@ -23,9 +23,19 @@ public partial class MainWindow
     private CancellationTokenSource? _appDiscoveryCts;
     private readonly object _appDiscoveryGate=new();
     internal Func<CancellationToken,Task<IReadOnlyList<DiscoveredApp>>> DiscoverInstalledApps {get;set;}=InstalledAppDiscovery.ReadAsync;
+    internal IReadOnlyList<DiscoveredApp> DiscoveredAppsSnapshot => _discoveredApps;
+    internal bool IsDiscoveringApps => _discoveringApps;
+    internal bool DiscoveredAppsLoaded => _discoveredAppsLoaded;
 
     private void InitializeApplications()
     {
+        if (!App.IsSelfTest && State.Dock.Enabled) return;
+        EnsureApplicationsViewInitialized();
+    }
+
+    internal void EnsureApplicationsViewInitialized()
+    {
+        if (_applicationsView != null || _quitting) return;
         _applicationsView=new ApplicationsView(
             ()=>State.Applications,
             ()=>(_discoveredApps,_discoveringApps,_discoveredAppsLoaded,_discoveryError,State.HiddenApplicationIds,State.PromotedApplicationIds,State.DemotedApplicationIds,State.CommonApplicationOrder),
@@ -358,8 +368,11 @@ public partial class MainWindow
     {
         _shortcuts=new ShortcutRegistry(new NativeShortcutBackend(_source!.Handle,!App.IsSelfTest));
         _shortcuts.Add(ShortcutCatalog.Wake,"唤出 / 收起文件坞",()=>{
-            if(_exitSaving||_windowPicker!=null)return;RecordDiagnosticState("hotkey");if(!UpdateCaptureVisibility()){if(IsVisible)CollapsePanel();else ExpandPanel();}
+            if(_exitSaving||_windowPicker!=null)return;RecordDiagnosticState("hotkey");if(!UpdateCaptureVisibility()){if(IsDock2Active)_dockShell!.ToggleDockWake();else if(IsVisible)CollapsePanel();else ExpandPanel();}
         },State.Shortcuts![ShortcutCatalog.Wake]);
+        _shortcuts.Add(ShortcutCatalog.CommandPalette,"打开命令面板",()=>{
+            if(!_exitSaving&&_windowPicker==null&&!_captureInteractionHeld)_dockShell?.OpenCommandPalette();
+        },State.Shortcuts[ShortcutCatalog.CommandPalette]);
         _shortcuts.Add(ShortcutCatalog.Pin,"窗口置顶",()=>{
             if(!_exitSaving&&_windowPicker==null&&!_captureInteractionHeld&&_windowPinning!=null)NotifyWindowPin(_windowPinning.Toggle(NativeMethods.GetForegroundWindow()));
         },State.Shortcuts[ShortcutCatalog.Pin]);
@@ -415,7 +428,7 @@ public partial class MainWindow
     }
     internal void OpenShortcutSettings(string? action=null)
     {
-        if(_shortcuts==null||_exitSaving)return;if(!IsVisible)ExpandPanel();
+        if(_shortcuts==null||_exitSaving)return;if(!IsVisible&&!IsDock2Active)ExpandPanel();
         OpenModuleDialog(new ShortcutSettingsView(this,_shortcuts,ChangeShortcutAsync,action,OpenAppShortcutCatalog));
     }
 

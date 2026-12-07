@@ -24,7 +24,8 @@ public partial class MainWindow
     {
         State.SelectedPage = NormalizePage(State.SelectedPage);
         PageRoot.Children.Remove(PageRail);PageRoot.Children.Remove(PageJoin);
-        _pageRailWindow=new PageRailWindow(this,PageRail,PageJoin);
+        if (App.IsSelfTest || !State.Dock.Enabled)
+            _pageRailWindow=new PageRailWindow(this,PageRail,PageJoin);
         IsVisibleChanged+=(_,_)=>UpdatePageRail();LocationChanged+=(_,_)=>_pageRailWindow?.Sync(State.DockSide=="Left",SelectedPageIndex,PageButtons.Length);
         _pagesReady = true;
         SizeChanged += (_, _) => UpdatePageRail();

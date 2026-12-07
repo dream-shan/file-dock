@@ -29,7 +29,9 @@ internal sealed class WindowPinningModule : IDisposable
 
     private readonly IPinDesktop _desktop;
     private readonly Dictionary<IntPtr, PinTarget> _pins = new();
+    private readonly Dictionary<uint, string> _processNameCache = new();
     private readonly PinNative.EventCallback _callback;
+    private System.Windows.Threading.DispatcherTimer? _nameChangeThrottle;
     private IntPtr _destroyHook, _nameHook;
     private readonly bool _watch;
     internal event Action? Changed;
@@ -41,9 +43,46 @@ internal sealed class WindowPinningModule : IDisposable
         _desktop = desktop; _watch = watch;
         _callback = (_, evt, hwnd, obj, child, _, _) => {
             if(obj!=0||child!=0)return;
-            if(evt==EventObjectDestroy && _pins.Remove(hwnd)) { UpdateHook(); Changed?.Invoke(); }
-            else if(evt==EventObjectNameChange && _pins.ContainsKey(hwnd)) Refresh();
+            if(evt==EventObjectDestroy && _pins.Remove(hwnd)) { PruneProcessNameCache(); UpdateHook(); Changed?.Invoke(); }
+            else if(evt==EventObjectNameChange && _pins.ContainsKey(hwnd)) QueueNameChangeRefresh();
         };
+    }
+
+    internal string ProcessNameFor(uint pid)
+    {
+        if (_processNameCache.TryGetValue(pid, out var cached)) return cached;
+        string name = PinNative.ProcessName(pid);
+        _processNameCache[pid] = name;
+        return name;
+    }
+
+    private void PruneProcessNameCache()
+    {
+        if (_processNameCache.Count == 0) return;
+        var activePids = new HashSet<uint>(_pins.Values.Select(p => p.Process));
+        foreach (uint pid in _processNameCache.Keys.Where(p => !activePids.Contains(p)).ToArray())
+            _processNameCache.Remove(pid);
+    }
+
+    private void QueueNameChangeRefresh()
+    {
+        if (App.IsSelfTest || System.Windows.Threading.Dispatcher.FromThread(System.Threading.Thread.CurrentThread) == null)
+        {
+            Refresh();
+            return;
+        }
+        _nameChangeThrottle ??= CreateNameChangeThrottle();
+        if (!_nameChangeThrottle.IsEnabled) _nameChangeThrottle.Start();
+    }
+
+    private System.Windows.Threading.DispatcherTimer CreateNameChangeThrottle()
+    {
+        var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(250)
+        };
+        timer.Tick += (_, _) => { timer.Stop(); Refresh(); };
+        return timer;
     }
     private void UpdateHook()
     {
@@ -64,6 +103,7 @@ internal sealed class WindowPinningModule : IDisposable
     }
     private void Unhook()
     {
+        _nameChangeThrottle?.Stop();
         if (_destroyHook!=IntPtr.Zero) { PinNative.UnhookWinEvent(_destroyHook); _destroyHook=IntPtr.Zero; }
         if (_nameHook!=IntPtr.Zero) { PinNative.UnhookWinEvent(_nameHook); _nameHook=IntPtr.Zero; }
     }
@@ -79,7 +119,7 @@ internal sealed class WindowPinningModule : IDisposable
                 changed |= _pins.Remove(pin.Handle);
             else if(current!=null && !_desktop.IsHung(pin.Handle) && current.Title!=pin.Title) {_pins[pin.Handle]=current;changed=true;}
         }
-        if (changed) { UpdateHook(); Changed?.Invoke(); }
+        if (changed) { PruneProcessNameCache(); UpdateHook(); Changed?.Invoke(); }
     }
     internal string Toggle(IntPtr hwnd)
     {
@@ -133,6 +173,7 @@ internal sealed class WindowPinningModule : IDisposable
     {
         RestoreAll();
         Unhook();
+        _processNameCache.Clear();
         Changed = null;
     }
 }

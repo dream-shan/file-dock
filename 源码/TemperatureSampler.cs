@@ -17,7 +17,7 @@ internal sealed class TemperatureSampler : IDisposable
     private CancellationTokenSource? _request;
     private Task? _worker;
     private bool _active, _disposed;
-    private int _generation, _failures;
+    private int _generation, _failures, _emptyReads;
     private long _nextAttempt, _sampledAt, _inactiveAt;
     private double? _value;
     private string _status = "温度采样已暂停";
@@ -46,6 +46,7 @@ internal sealed class TemperatureSampler : IDisposable
             // 视为同一次会话，保留退避节奏，避免抖动式重试。最短重试间隔即判定阈值。
             if (active)
             {
+                _emptyReads = 0;
                 if (_milliseconds() - _inactiveAt >= RetryMilliseconds[0]) { _failures = 0; _nextAttempt = 0; }
             }
             else _inactiveAt = _milliseconds();
@@ -90,9 +91,21 @@ internal sealed class TemperatureSampler : IDisposable
                 _sampledAt = _milliseconds();
                 _status = _value.HasValue ? "CPU Tctl/Tdie 或封装温度 · 独立采样 · 专用温度服务" : "传感器暂未返回有效温度";
                 _failures = 0;
-                // Anchor normal cadence to request start. Measuring from response
-                // completion would skip every other one-second UI tick.
-                _nextAttempt = startedAt + 1000;
+                if (_value.HasValue)
+                {
+                    _emptyReads = 0;
+                    // Anchor normal cadence to request start. Measuring from response
+                    // completion would skip every other one-second UI tick.
+                    _nextAttempt = startedAt + 1000;
+                }
+                else
+                {
+                    // Transient missing readings retry at 1s, but sustained NaN (VM / unsupported CPU)
+                    // backs off to 5s / 15s to avoid opening a named pipe every second indefinitely.
+                    _emptyReads = Math.Min(_emptyReads + 1, 100);
+                    int cadence = _emptyReads >= 10 ? 15_000 : _emptyReads >= 5 ? 5_000 : 1000;
+                    _nextAttempt = startedAt + cadence;
+                }
             }
         }
         catch (Exception error)

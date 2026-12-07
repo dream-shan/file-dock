@@ -32,7 +32,11 @@ internal sealed class ControlCenterView : UserControl,IDisposable
     private readonly WirelessView? _wireless;
     private string? _chosenOutput,_chosenMic;
     private string _deviceSignature="";
-    private bool _updating,_disposed,_paused;
+    private bool _updating,_disposed,_paused,_wirelessExternalActive;
+    internal WirelessQuickState WifiState=>_wireless?.WifiState??new(null,false,false,"暂不可用",null);
+    internal WirelessQuickState BluetoothState=>_wireless?.BluetoothState??new(null,false,false,"暂不可用",null);
+    internal event Action<WirelessQuickState>? WifiStateChanged;
+    internal event Action<WirelessQuickState>? BluetoothStateChanged;
     internal ControlCenterView(AudioController audio,BrightnessController? brightness=null,PowerController? power=null,string? preferredScreen=null,Func<string?,Task<bool>>? saveScreen=null,Action? openPowerSettings=null,bool wireless=false,bool nativeWireless=true,HardwareController? hardware=null,Func<IReadOnlyList<HardwarePerformancePreset>>? getHardwarePresets=null,Func<IReadOnlyList<HardwarePerformancePreset>,Task<bool>>? saveHardwarePresets=null)
     {
         _audio=audio;_writeTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(80)};_writeTimer.Tick+=(_,_)=>Flush();
@@ -41,6 +45,8 @@ internal sealed class ControlCenterView : UserControl,IDisposable
         if(wireless)
         {
             _wireless=new WirelessView(()=>ShowExtra(_wireless!.WifiDetails,"Wi-Fi"),()=>ShowExtra(_wireless!.BluetoothDetails,"蓝牙"),()=>ShowDetails(true),nativeWireless);
+            _wireless.WifiStateChanged+=state=>WifiStateChanged?.Invoke(state);
+            _wireless.BluetoothStateChanged+=state=>BluetoothStateChanged?.Invoke(state);
             _home.Children.Add(_wireless.Home);
         }
         _output=new AudioLevelRow("音量",QueueVolume,SetMute,Flush,HasPending,false);_microphone=new AudioLevelRow("麦克风",QueueVolume,SetMute,Flush,HasPending,true);
@@ -93,8 +99,16 @@ internal sealed class ControlCenterView : UserControl,IDisposable
     private void Flush(){_writeTimer.Stop();long until=Environment.TickCount64+600;foreach(var pair in _pending){_inflight[pair.Key]=(pair.Value,until);_audio.SetLevel(pair.Key,volume:pair.Value);}_pending.Clear();_brightness?.Flush();}
     private void CancelPending(){_writeTimer.Stop();_pending.Clear();_inflight.Clear();_brightness?.Cancel();}
     internal void SetPaused(bool paused){if(_paused==paused||_disposed)return;_paused=paused;SyncActivity();}
+    internal void SetExternalWirelessActive(bool active)
+    {
+        if(_disposed||_wirelessExternalActive==active)return;
+        _wirelessExternalActive=active;
+        _wireless?.SetActive(!_paused&&(IsVisible||_wirelessExternalActive));
+    }
+    internal void ToggleWifi(){if(!_disposed)_wireless?.ToggleWifi();}
+    internal void ToggleBluetooth(){if(!_disposed)_wireless?.ToggleBluetooth();}
     private void SyncActivity(){bool active=IsVisible&&!_paused;if(!active)CancelPending();SetActive(active);}
-    private void SetActive(bool active){_audio.SetActive(active);_brightnessController?.SetActive(active);_powerController?.SetActive(active);_hardwareController?.SetActive(active);_wireless?.SetActive(active);}
+    private void SetActive(bool active){_audio.SetActive(active);_brightnessController?.SetActive(active);_powerController?.SetActive(active);_hardwareController?.SetActive(active);_wireless?.SetActive(active||(!_paused&&_wirelessExternalActive));}
     private void ScrollTop(){if(Content is ScrollViewer scroll)scroll.ScrollToTop();}
     private void NavigateHome(){Flush();_wireless?.ShowDetails(null);_details.Visibility=Visibility.Collapsed;_home.Visibility=Visibility.Visible;ScrollTop();}
     internal bool TryNavigateBack()
@@ -102,7 +116,13 @@ internal sealed class ControlCenterView : UserControl,IDisposable
         if(_disposed||_details.Visibility!=Visibility.Visible)return false;
         NavigateHome();return true;
     }
-    internal void RefreshWireless(){if(!_disposed&&IsVisible&&!_paused)_wireless?.Refresh();}
+    internal void RefreshWireless(){if(!_disposed&&!_paused&&(IsVisible||_wirelessExternalActive))_wireless?.Refresh();}
+    internal void OpenWifiDetails(){if(_wireless!=null)ShowExtra(_wireless.WifiDetails,"Wi-Fi");}
+    internal void OpenBluetoothDetails(){if(_wireless!=null)ShowExtra(_wireless.BluetoothDetails,"蓝牙");}
+    internal void OpenPowerDetails(){if(_power!=null)ShowExtra(_power.Details,"电源");}
+    internal void OpenDisplayDetails(){if(_brightness!=null)ShowExtra(_brightness.Details,"显示器");}
+    internal void OpenHardwareDetails(){if(_hardware!=null)ShowExtra(_hardware.Details,"硬件与性能");}
+    internal void OpenAudioSessions()=>ShowDetails(false);
     private void ShowWirelessPanel(FrameworkElement? panel)
     {
         if(_wireless==null)return;

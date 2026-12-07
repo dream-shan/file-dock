@@ -13,6 +13,7 @@
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\Shared\HardwareProtocolShared.cs" Link="Shared\HardwareProtocolShared.cs" />
     <InternalsVisibleTo Include="FileDockTemperature.Verification" />
   </ItemGroup>
   <ItemGroup>

@@ -84,6 +84,7 @@ internal static class DiagnosticLog
 
     internal static bool Initialize(string dataDirectory)
     {
+        Flush(200);
         var writer = new DiagnosticWriter(Path.Combine(dataDirectory, "Diagnostics"));
         bool ready = writer.Write("startup", $"version={App.VersionLabel}; os={Environment.OSVersion.Version}; runtime={Environment.Version}; selfTest={App.IsSelfTest}");
         var queue = new BlockingCollection<byte[]>(QueueCapacity);

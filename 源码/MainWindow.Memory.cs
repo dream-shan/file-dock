@@ -60,9 +60,30 @@ public partial class MainWindow
         _memorySessionLocked=paused; UpdatePerformanceActivity();
     }
     internal void EnableMemoryForVerification() { _memoryTestEnabled=true; UpdateMemoryActivity(); }
+    internal void UpdateMemoryPollingCadence()
+    {
+        if (_memoryTimer == null || _memoryDisposed) return;
+        if (App.IsSelfTest || !IsDock2Active)
+        {
+            _memoryTimer.Interval = TimeSpan.FromSeconds(2);
+            return;
+        }
+        var style = State.Dock.ParsedCollapsedStyle;
+        bool collapsed = _dockShell?.IsDockCollapsed == true;
+        int seconds = !collapsed ? 4 : style switch
+        {
+            Features.DockShell.CollapsedEntryStyle.ZeroPixel => 10,
+            Features.DockShell.CollapsedEntryStyle.EdgeHandle => 6,
+            _ => 4
+        };
+        var next = TimeSpan.FromSeconds(seconds);
+        if (_memoryTimer.Interval != next) _memoryTimer.Interval = next;
+    }
+
     private void UpdateMemoryActivity()
     {
         if (_memoryTimer==null || _memoryDisposed) return;
+        UpdateMemoryPollingCadence();
         bool active = !_quitting && !MemoryPaused && !_performanceActive && (!App.IsSelfTest || _memoryTestEnabled);
         if (active == _memoryTimer.IsEnabled) return;
         if (active) { ReadMemoryOnly(); _memoryTimer.Start(); } else _memoryTimer.Stop();
@@ -77,12 +98,15 @@ public partial class MainWindow
     {
         _memoryPercent=memory.Percent;
         _memoryWarning=MemoryPressure.Warning(_memoryWarning,_memoryPercent);
-        MemoryCard.Set(_memoryPercent, Capacity(memory.Used,memory.Total));
+        if (IsVisible || !IsDock2Active || App.IsSelfTest)
+            MemoryCard.Set(_memoryPercent, Capacity(memory.Used,memory.Total));
         ApplyMemoryAppearance();
     }
     private void ApplyMemoryAppearance(bool animate=true)
     {
-        if (MemoryCard==null) return;
+        _dock?.SetMemoryPressure(_memoryPercent,animate);
+        _dockShell?.NotifyMemoryPercent(_memoryPercent);
+        if (MemoryCard==null || (!IsVisible && IsDock2Active && !App.IsSelfTest)) return;
         Color next=_memoryPercent.HasValue ? MemoryPressure.ColorFor(_memoryPercent.Value,IsDarkTheme) : ThemePalette.Brush("MemoryAccent").Color;
         if (_memoryBrush==null) { _memoryBrush=new SolidColorBrush(next); }
         else if (_memoryBrush.Color != next)
@@ -94,7 +118,6 @@ public partial class MainWindow
         }
         MemoryCard.Accent=_memoryBrush;
         MemoryCard.Notice=_memoryWarning ? "占用偏高" : "";
-        _dock?.SetMemoryPressure(_memoryPercent,animate);
         UpdateMemoryActionHint();
     }
     private void UpdateMemoryActionHint()

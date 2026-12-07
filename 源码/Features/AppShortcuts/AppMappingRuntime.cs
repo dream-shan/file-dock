@@ -208,10 +208,13 @@ internal sealed class AppMappingDesktop : IAppMappingDesktop
     {
         long now = Environment.TickCount64;
         if (target == _cachedWindow && now < _cachedUntil) return _cachedImagePath;
-        string? path = AppShortcutTarget.Read(target.Handle)?.Path;
+        string? path = AppShortcutTarget.ReadImagePathFast(target.Handle, target.Process, target.Thread);
         _cachedWindow = target;
         _cachedImagePath = path;
-        _cachedUntil = now + 1500;
+        // Same (HWND, PID, TID) keeps its executable path across its lifetime; foreground
+        // WinEvent prewarm refreshes on window switch. 30s caps stale misses without hitting
+        // OpenProcess repeatedly on steady focus.
+        _cachedUntil = now + 30_000;
         return path;
     }
 

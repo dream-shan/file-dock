@@ -8,6 +8,11 @@ namespace FileDockDemo;
 // filters and virtual adapters, so the same traffic is never summed twice.
 internal static class NetworkTraffic
 {
+    private static readonly int RowSize = Marshal.SizeOf<InterfaceRow>();
+    private static readonly int TypeOffset = Marshal.OffsetOf<InterfaceRow>(nameof(InterfaceRow.Type)).ToInt32();
+    private static readonly int FlagsOffset = Marshal.OffsetOf<InterfaceRow>(nameof(InterfaceRow.Flags)).ToInt32();
+    private static readonly int OperStatusOffset = Marshal.OffsetOf<InterfaceRow>(nameof(InterfaceRow.OperStatus)).ToInt32();
+
     internal readonly record struct Counter(string Id, string Name, long Received, long Sent);
     internal static List<Counter> Read()
     {
@@ -17,12 +22,18 @@ internal static class NetworkTraffic
         // 结束枚举（提前 break 时甚至要等 GC），原生表会长期驻留。
         try
         {
-            int count = Marshal.ReadInt32(table), size = Marshal.SizeOf<InterfaceRow>();
+            int count = Marshal.ReadInt32(table);
             for (int i = 0; i < count; i++)
             {
                 // MIB_IF_TABLE2.Table is aligned on an eight-byte boundary.
-                var row = Marshal.PtrToStructure<InterfaceRow>(IntPtr.Add(table, 8 + i * size));
-                if (!IsPhysicalTrafficInterface(row.Flags, row.Type, row.OperStatus)) continue;
+                IntPtr rowPtr = IntPtr.Add(table, 8 + i * RowSize);
+                // Pre-filter virtual/inactive interfaces via raw offsets before marshalling
+                // the 1.3 KB row (two 257-char Unicode strings and two 32-byte arrays).
+                byte flags = Marshal.ReadByte(rowPtr, FlagsOffset);
+                uint type = unchecked((uint)Marshal.ReadInt32(rowPtr, TypeOffset));
+                uint operStatus = unchecked((uint)Marshal.ReadInt32(rowPtr, OperStatusOffset));
+                if (!IsPhysicalTrafficInterface(flags, type, operStatus)) continue;
+                var row = Marshal.PtrToStructure<InterfaceRow>(rowPtr);
                 if (row.InOctets > long.MaxValue || row.OutOctets > long.MaxValue) continue;
                 counters.Add(new Counter(row.Guid.ToString(), row.Alias, (long)row.InOctets, (long)row.OutOctets));
             }

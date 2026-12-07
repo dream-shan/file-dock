@@ -12,12 +12,15 @@ internal sealed class ScreenshotOverlay : Form
     private readonly Bitmap _frame;
     private readonly Rectangle _desktop;
     private readonly FlowLayoutPanel _actions;
+    private readonly SolidBrush _shadeBrush = new(Color.FromArgb(85, Color.Black));
+    private readonly Pen _selectionPen = new(Color.DeepSkyBlue, 1);
     private Point _anchor;
     private Rectangle _selection;
     private bool _dragging;
     private bool _dialogOpen;
     private bool _watchingSession;
     private bool _ready;
+    private bool _closing;
     internal string Result { get; private set; } = "已取消截图";
     internal string? Failure { get; private set; }
 
@@ -123,8 +126,21 @@ internal sealed class ScreenshotOverlay : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _scaledFont?.Dispose(); _scaledFont = null; }
+        if (disposing)
+        {
+            _scaledFont?.Dispose(); _scaledFont = null;
+            _shadeBrush.Dispose();
+            _selectionPen.Dispose();
+        }
         base.Dispose(disposing);
+    }
+
+    private void RequestAsyncClose()
+    {
+        if (_closing) return;
+        _closing = true;
+        Hide();
+        BeginInvoke(new Action(Close));
     }
 
     protected override void WndProc(ref Message message)
@@ -142,15 +158,12 @@ internal sealed class ScreenshotOverlay : Form
         // without actual desktop geometry change; only abort if virtual screen actually changed.
         if (message.Msg == 0x02E0)
         {
-            if (Visible && _ready && SystemInformation.VirtualScreen != _desktop)
-            {
-                Hide();
-                BeginInvoke(new Action(Close));
-            }
+            if (Visible && _ready && !_closing && SystemInformation.VirtualScreen != _desktop)
+                RequestAsyncClose();
             return;
         }
         // Discard stale screen pixels if geometry, power, or login session changes.
-        if (Visible && (message.Msg == 0x007E
+        if (Visible && !_closing && (message.Msg == 0x007E
             || (_ready && !_dialogOpen && message.Msg == 0x001C && message.WParam == 0)
             || (message.Msg == 0x0218 && message.WParam == 4)
             || (message.Msg == 0x02B1 && message.WParam.ToInt32() is 2 or 4 or 7)))
@@ -160,8 +173,7 @@ internal sealed class ScreenshotOverlay : Form
             IntPtr popup = GetLastActivePopup(Handle);
             if (_dialogOpen && popup != IntPtr.Zero && popup != Handle)
                 PostMessage(popup, 0x0010, IntPtr.Zero, IntPtr.Zero);
-            Hide();
-            BeginInvoke(new Action(Close));
+            RequestAsyncClose();
         }
         base.WndProc(ref message);
     }
@@ -251,12 +263,10 @@ internal sealed class ScreenshotOverlay : Form
         e.Graphics.DrawImage(_frame, clip, clip, GraphicsUnit.Pixel);
         using var outside = new Region(clip);
         if (!_selection.IsEmpty) outside.Exclude(_selection);
-        using var shade = new SolidBrush(Color.FromArgb(85, Color.Black));
-        e.Graphics.FillRegion(shade, outside);
+        e.Graphics.FillRegion(_shadeBrush, outside);
         if (!_selection.IsEmpty)
         {
-            using var pen = new Pen(Color.DeepSkyBlue, 1);
-            e.Graphics.DrawRectangle(pen, _selection.X, _selection.Y, _selection.Width - 1, _selection.Height - 1);
+            e.Graphics.DrawRectangle(_selectionPen, _selection.X, _selection.Y, _selection.Width - 1, _selection.Height - 1);
         }
         else if (!_dragging)
         {

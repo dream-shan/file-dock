@@ -13,6 +13,12 @@ public partial class MainWindow
     private void InitializeWindowPinning()
     {
         _windowPinning=new WindowPinningModule(new PinNative(),!App.IsSelfTest);
+        if (!App.IsSelfTest && State.Dock.Enabled) return;
+        EnsureToolsViewInitialized();
+    }
+    internal void EnsureToolsViewInitialized()
+    {
+        if (_toolsView != null || _windowPinning == null || _quitting) return;
         _toolsView=new WindowPinningView(this,_windowPinning,PickPinWindow,State.WindowPinHotkeyEnabled,
             State.WindowPinModifiers,State.WindowPinKey,(_,_,_)=>"请在统一快捷键管理中修改。",_pinRegistrationStatus,
             ()=>OpenShortcutSettings(ShortcutCatalog.Pin),()=>OpenShortcutSettings(), RunScreenshot, BuildScreenshotOptions);
@@ -23,6 +29,7 @@ public partial class MainWindow
     private void OpenWindowPinning()
     {
         if(_windowPinning==null||_windowPicker!=null)return;
+        if (IsDock2Active && !App.IsSelfTest) { _dockShell!.OpenStudio("tools"); return; }
         if(!IsVisible)ExpandPanel();
         SelectPage("Tools");
         if(IsToolsPage)_toolsView?.ShowDetails();

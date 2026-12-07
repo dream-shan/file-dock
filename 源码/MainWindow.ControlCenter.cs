@@ -9,13 +9,29 @@ namespace FileDockDemo;
 public partial class MainWindow
 {
     private ControlCenterView? _controlCenter;
+    private AudioController? _audioController;
+    private BrightnessController? _brightnessController;
+    private PowerController? _powerController;
+    private HardwareController? _hardwareController;
+    internal AudioController? AudioControllerService => _audioController;
+    internal BrightnessController? BrightnessControllerService => _brightnessController;
+    internal PowerController? PowerControllerService => _powerController;
+    internal HardwareController? HardwareControllerService => _hardwareController;
+    private bool _controlCenterInitialized;
     private Task _controlPreferenceSave=Task.CompletedTask;
     private void InitializeControlCenter()
     {
-        var audio=new AudioController(()=>new CoreAudioBackend(),Dispatcher);
-        var brightness=new BrightnessController(()=>new WindowsBrightnessBackend(!App.IsSelfTest),Dispatcher);
-        var power=new PowerController(()=>new WindowsPowerBackend(!App.IsSelfTest),Dispatcher);
-        var hardware=new HardwareController(()=>new WindowsHardwareBackend(!App.IsSelfTest),Dispatcher);
+        if (!App.IsSelfTest && State.Dock.Enabled) return;
+        EnsureControlCenterInitialized();
+    }
+    internal void EnsureControlCenterInitialized()
+    {
+        if (_controlCenterInitialized || _quitting) return;
+        _controlCenterInitialized = true;
+        var audio=_audioController=new AudioController(()=>new CoreAudioBackend(),Dispatcher);
+        var brightness=_brightnessController=new BrightnessController(()=>new WindowsBrightnessBackend(!App.IsSelfTest),Dispatcher);
+        var power=_powerController=new PowerController(()=>new WindowsPowerBackend(!App.IsSelfTest),Dispatcher);
+        var hardware=_hardwareController=new HardwareController(()=>new WindowsHardwareBackend(!App.IsSelfTest),Dispatcher);
         _controlCenter=new ControlCenterView(audio,brightness,power,State.PreferredBrightnessDisplayId,id=>{
             var task=SavePreferredBrightnessAsync(id);TrackControlPreferenceSave(task);return task;
         },()=>{using var settings=Process.Start(new ProcessStartInfo("ms-settings:powersleep"){UseShellExecute=true});},wireless:true,nativeWireless:!App.IsSelfTest,hardware:hardware,

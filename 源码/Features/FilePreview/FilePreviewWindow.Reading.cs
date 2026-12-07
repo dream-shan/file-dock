@@ -72,17 +72,18 @@ internal sealed partial class FilePreviewWindow
     private void ShowMarkdown(string text, MarkdownDocument document)
     {
         var rendered = MarkdownPreview.Create(document);
-        var (raw, find) = TextView(text, true);
+        (FrameworkElement View, Action Find)? rawPair = null;
+        (FrameworkElement View, Action Find) EnsureRaw() => rawPair ??= TextView(text, true);
         _content.Content = rendered;
         Button? viewToggle = null, search = null;
         void SetReading(bool reading)
         {
-            _content.Content = reading ? rendered : raw;
+            _content.Content = reading ? rendered : EnsureRaw().View;
             viewToggle!.Content = reading ? "查看原文" : "阅读视图";
             search!.Content = reading ? "查找原文" : "查找";
         }
-        viewToggle = AddControl("查看原文", () => SetReading(ReferenceEquals(_content.Content, raw)));
-        search = AddControl("查找原文", () => { SetReading(false); find(); });
+        viewToggle = AddControl("查看原文", () => SetReading(rawPair.HasValue && ReferenceEquals(_content.Content, rawPair.Value.View)));
+        search = AddControl("查找原文", () => { SetReading(false); EnsureRaw().Find(); });
     }
 
     private static (FrameworkElement View, Action Find) TextView(string text, bool wrap)

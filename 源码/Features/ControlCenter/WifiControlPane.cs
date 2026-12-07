@@ -67,6 +67,9 @@ internal sealed class WifiControlPane:IDisposable
 
     internal WirelessTile Tile{get;}
     internal StackPanel Details{get;}
+    internal WirelessQuickState CurrentState{get;private set;}=new(null,false,false,"未读取",null);
+    internal event Action<WirelessQuickState>? QuickStateChanged;
+    internal void Toggle()=>_ = ToggleAsync();
     private WifiAdapter? Selected=>_inventory.FirstOrDefault(a=>a.Id==_selected);
 
     internal void SetActive(bool active)
@@ -253,7 +256,12 @@ internal sealed class WifiControlPane:IDisposable
         if(_disposed)return;
         var adapter=Selected;bool ready=_scope.Active&&!_scope.Busy;
         string summary=adapter?.Status??(_scope.Busy?"正在读取…":_scope.Message!=null?"暂不可用":"未检测到网卡");
-        Tile.Render(summary,ready&&adapter is{Enabled:not null,Blocked:false},adapter?.Enabled,_scope.Message);
+        bool canToggle=ready&&adapter is{Enabled:not null,Blocked:false};
+        bool? isOn=adapter?.Enabled??(adapter?.Connected==true?true:null);
+        string tip=_scope.Message??(adapter?.Connectivity is { } conn?$"{summary} · {conn}":summary);
+        Tile.Render(summary,canToggle,isOn,_scope.Message);
+        CurrentState=new WirelessQuickState(isOn,adapter?.Connected==true,canToggle,summary,tip);
+        QuickStateChanged?.Invoke(CurrentState);
         if(_scope.Message!=null&&_detailsLifetime==null)Tile.ToolTip=_scope.Message;else Tile.ClearValue(FrameworkElement.ToolTipProperty);
         _status.Text=adapter?.Connectivity is { } access?$"{summary} · {access}":summary;
         _operation.Text=_scope.Busy?"正在处理…":_scope.Message??"";

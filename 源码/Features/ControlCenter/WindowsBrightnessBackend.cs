@@ -60,9 +60,11 @@ internal sealed class WindowsBrightnessBackend:IBrightnessBackend
                 // WMI can return DBNull or omit the property entirely, which made the
                 // hard cast throw an InvalidCastException the catch clauses missed.
                 if(row["InstanceName"] as string is not { Length:>0 } instance)continue;
-                values.Add((instance,Convert.ToInt32(row["CurrentBrightness"])));
+                object? rawBrightness=row["CurrentBrightness"];
+                if(rawBrightness is null or DBNull)continue;
+                values.Add((instance,Convert.ToInt32(rawBrightness)));
             }
-        }catch(ManagementException){}catch(COMException){}catch(UnauthorizedAccessException){}
+        }catch(ManagementException){}catch(COMException){}catch(UnauthorizedAccessException){}catch(InvalidCastException){}catch(FormatException){}catch(OverflowException){}
         return UniqueWmiValues(values);
     }
     internal static Dictionary<string,(string Instance,int Percent)> UniqueWmiValues(IEnumerable<(string Instance,int Percent)> source)
